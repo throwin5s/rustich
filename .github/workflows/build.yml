@@ -1,9 +1,12 @@
-name: build
+name: build and release
 
 on:
   push:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -14,3 +17,86 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - run: cargo test --release
+
+  release:
+    # Publish a Windows build from main only (not from pull requests).
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p package
+          cp target/release/rustich.exe package/
+          cat > package/READ-ME-FIRST.txt <<'NOTES'
+          Rustich - a small, ad-free Twitch player (Windows x64)
+          =====================================================
+
+          1. Put libmpv next to rustich.exe:
+             - download an mpv-dev archive from
+               https://github.com/shinchiro/mpv-winbuild-cmake/releases
+             - copy mpv-2.dll (or libmpv-2.dll) into this folder
+
+          2. Run rustich.exe, or start it already watching a channel:
+
+                 rustich.exe tarik
+
+             Settings and the last channel live in
+             %APPDATA%\Rustich\config.conf
+
+          In the window: type a channel and press Enter, Space pauses,
+          F toggles fullscreen, M mutes. The settings page holds the
+          preferred quality, the ad switch and an optional Twitch token.
+
+          If the video ends up in a separate mpv window instead of inside
+          Rustich, the OpenGL render context could not be created on this
+          machine - playback still works, and the status line says so.
+          Missing-DLL messages list every file name that was looked for.
+
+          Built from SHA_PLACEHOLDER - untested on Windows by the author,
+          who has only ever watched the macOS build.
+          NOTES
+          sed -i "s/SHA_PLACEHOLDER/${{ github.sha }}/" package/READ-ME-FIRST.txt
+          powershell -NoProfile -Command "Compress-Archive -Path package/* -DestinationPath rustich-windows-x64.zip -Force"
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          build="built from main at ${GITHUB_SHA:0:7}"
+
+          cat > release-notes.md <<NOTES
+          A small, ad-free Twitch player. This build is Windows x64; it needs
+          libmpv's DLL next to the executable (see READ-ME-FIRST.txt in the zip).
+
+          - mpv does the decoding, so no browser and no Electron
+          - Twitch's ad segments are stripped from the HLS playlist by a local proxy
+          - memory is roughly 195 MB while playing 1080p60 (measured on macOS)
+
+          \`\`\`powershell
+          rustich.exe                       # open the player
+          rustich.exe tarik                 # start watching a channel
+          rustich.exe --probe tarik         # print what would be played, no window
+          \`\`\`
+
+          $build. The macOS build is the one that has actually been watched;
+          this Windows build is compiled and tested by CI but not run by the author.
+          NOTES
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Rustich $version (Windows x64)" --notes-file release-notes.md
+          else
+            gh release create "$tag" --target main --title "Rustich $version (Windows x64)" --notes-file release-notes.md
+          fi
+          gh release upload "$tag" rustich-windows-x64.zip --clobber
+          echo "released $tag: https://github.com/${{ github.repository }}/releases/tag/$tag"
