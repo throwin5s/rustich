@@ -251,7 +251,7 @@ mod platform {
     }
 
     pub const HINT: &str =
-        "put libmpv's DLL next to rustich.exe (or on PATH); the mpv-dev archive has it";
+        "put mpv's DLL (mpv-2.dll or libmpv-2.dll) next to rustich.exe — the release zip already contains it";
 
     pub fn candidates() -> Vec<String> {
         ["mpv-2.dll", "libmpv-2.dll", "libmpv-1.dll", "libmpv.dll"]

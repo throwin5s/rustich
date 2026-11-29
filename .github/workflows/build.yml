@@ -29,40 +29,95 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
 
-      - name: Package
+      - name: Package with libmpv
         shell: bash
         run: |
+          set -uo pipefail
+          rm -rf package mpv-dev mpv-dev.7z
           mkdir -p package
           cp target/release/rustich.exe package/
+
+          # Fetch the newest x86-64 libmpv and ship it in the zip, so the app
+          # runs without hunting for a DLL.
+          api=https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest
+          url=$(curl -fsSL "$api" \
+            | grep -o '"browser_download_url": *"[^"]*mpv-dev-x86_64-[0-9][^"]*\.7z"' \
+            | head -1 | sed 's/.*"\(https[^"]*\)"/\1/')
+          echo "mpv dev archive: ${url:-none}"
+          if [ -n "$url" ] && curl -fsSL -o mpv-dev.7z "$url"; then
+            sevenzip="/c/Program Files/7-Zip/7z.exe"
+            [ -x "$sevenzip" ] || sevenzip=7z
+            "$sevenzip" x -y -ompv-dev mpv-dev.7z >/dev/null
+            if [ -d mpv-dev ]; then
+              find mpv-dev -iname '*.dll' -exec cp {} package/ \;
+              find mpv-dev -iname 'COPYING*' -exec cp {} package/ \; 2>/dev/null
+            fi
+          fi
+
+          if ls package/*.dll >/dev/null 2>&1; then
+            {
+              echo "libmpv from $(basename "$url" .7z)"
+              echo "https://github.com/shinchiro/mpv-winbuild-cmake/releases"
+              echo "mpv is GPL-licensed; its source is https://github.com/mpv-player/mpv"
+            } > package/LIBMPV-NOTICE.txt
+            dll_note="libmpv is included in this folder (the mpv-2.dll), so there is
+          nothing to install. If Windows ever refuses to load it, a newer one is at
+          https://github.com/shinchiro/mpv-winbuild-cmake/releases"
+          else
+            dll_note="libmpv is NOT in this folder. Download an mpv-dev-x86_64 archive from
+          https://github.com/shinchiro/mpv-winbuild-cmake/releases and copy its
+          mpv-2.dll (or libmpv-2.dll) next to rustich.exe"
+          fi
+
           cat > package/READ-ME-FIRST.txt <<NOTES
           Rustich - a small, ad-free Twitch player (Windows x64)
           =====================================================
 
-          1. Put libmpv next to rustich.exe:
-             - download an mpv-dev archive from
-               https://github.com/shinchiro/mpv-winbuild-cmake/releases
-             - copy mpv-2.dll (or libmpv-2.dll) into this folder
+          Run rustich.exe, or start it already watching a channel:
 
-          2. Run rustich.exe, or start it already watching a channel:
+                rustich.exe tarik
 
-                 rustich.exe tarik
+          $dll_note
 
-             Settings and the last channel live in
-             %APPDATA%\Rustich\config.conf
+          WINDOWS PROTECTED YOUR PC
+          -------------------------
+          SmartScreen says that for any unsigned exe that came from the internet.
+          Click "More info", then "Run anyway". To stop it asking again, clear the
+          mark that downloading left on the files, once:
 
-          In the window: type a channel and press Enter, Space pauses,
-          F toggles fullscreen, M mutes. The settings page holds the
-          preferred quality, the ad switch and an optional Twitch token.
+                powershell -NoProfile -Command "Get-ChildItem -File | Unblock-File"
 
-          If the video ends up in a separate mpv window instead of inside
-          Rustich, the OpenGL render context could not be created on this
-          machine - playback still works, and the status line says so.
-          Missing-DLL messages list every file name that was looked for.
+          That is the same as "Unblock" in the file's Properties. Only a paid
+          code-signing certificate removes the warning for good.
 
-          Built from ${{ github.sha }} - untested on Windows by the author,
-          who has only ever watched the macOS build.
+          USING IT
+          --------
+          Type a channel and press Enter. Space pauses, F toggles fullscreen, M
+          mutes. The settings page holds the preferred quality, the ad switch and
+          an optional Twitch token. Settings live in %APPDATA%\Rustich\config.conf
+
+          No console window opens. For console output use a terminal mode:
+
+                rustich.exe --probe tarik      what would be played, no window
+                rustich.exe --help
+                set RUSTICH_DEBUG=1            mpv's state, once a second
+
+          If the video ends up in a separate mpv window instead of inside Rustich,
+          the OpenGL render context could not be created on this machine: playback
+          still works and the status line says so.
+
+          Built from ${{ github.sha }} - untested on Windows by the author, who has
+          only ever watched the macOS build.
           NOTES
+
+          ls -la package
+
+      - name: Zip
+        shell: bash
+        run: |
+          set -euo pipefail
           powershell -NoProfile -Command "Compress-Archive -Path package/* -DestinationPath rustich-windows-x64.zip -Force"
+          ls -la rustich-windows-x64.zip
 
       - name: Publish release
         shell: bash
@@ -75,11 +130,12 @@ jobs:
           build="built from main at ${GITHUB_SHA:0:7}"
 
           cat > release-notes.md <<NOTES
-          A small, ad-free Twitch player. This build is Windows x64; it needs
-          libmpv's DLL next to the executable (see READ-ME-FIRST.txt in the zip).
+          A small, ad-free Twitch player. This build is Windows x64 and already
+          contains libmpv, so there is nothing to install next to it.
 
           - mpv does the decoding, so no browser and no Electron
           - Twitch's ad segments are stripped from the HLS playlist by a local proxy
+          - no console window behind the player
           - memory is roughly 195 MB while playing 1080p60 (measured on macOS)
 
           \`\`\`powershell
@@ -88,8 +144,12 @@ jobs:
           rustich.exe --probe tarik         # print what would be played, no window
           \`\`\`
 
-          $build. The macOS build is the one that has actually been watched;
-          this Windows build is compiled and tested by CI but not run by the author.
+          SmartScreen will still warn the first time, because the executable is not
+          code-signed; "More info" then "Run anyway", or unblock the files with
+          \`Get-ChildItem -File | Unblock-File\` so it stops asking.
+
+          $build. The macOS build is the one that has actually been watched; this
+          Windows build is compiled and tested by CI but not run by the author.
           NOTES
 
           if gh release view "$tag" >/dev/null 2>&1; then

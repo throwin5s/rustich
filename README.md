@@ -30,7 +30,7 @@ usually sits at a gigabyte or more.
   with Visual Studio Build Tools, which the TLS library's C code needs.
 - libmpv, at runtime only — nothing to link against:
   `brew install mpv` on macOS, your distribution's libmpv on Linux, and on
-  Windows the DLL from the mpv-dev archive (below).
+  Windows the DLL that ships in the release zip.
 
 libmpv is loaded at run time, so the project builds on a machine without mpv
 installed and simply reports it in the window when you press play.
@@ -50,20 +50,38 @@ needs no libmpv at all.
 ## Windows
 
 Untested by me — I have only run this on macOS. The platform code is there and
-CI builds it on `windows-latest`, but expect rough edges.
+CI builds and tests it on `windows-latest`, but expect rough edges.
 
-1. Install Rust from [rustup.rs](https://rustup.rs) (the default MSVC toolchain)
-   and Visual Studio Build Tools with the "Desktop development with C++" workload.
-2. Get libmpv. Download an mpv Windows build that ships the shared library: the
-   `mpv-dev` archive from [shinchiro's builds](https://github.com/shinchiro/mpv-winbuild-cmake/releases)
-   contains `mpv-2.dll` / `libmpv-2.dll` together with the headers.
-3. Put that DLL next to `rustich.exe` (after `cargo build --release` it is in
-   `target\release\`), or anywhere on `PATH`.
-4. Run it:
+The CI release already contains libmpv, so there are only two steps:
 
-   ```powershell
-   cargo run --release -- tarik
-   ```
+1. Download `rustich-windows-x64.zip` from
+   [Releases](https://github.com/throwin5s/rustich/releases), unzip it.
+2. Run `rustich.exe` (or `rustich.exe tarik` to start on a channel).
+
+**The SmartScreen pop-up.** Windows shows "Windows protected your PC" because the
+executable is not code-signed — a certificate costs money and needs identity
+validation, so it is not signed. Click *More info → Run anyway*, or clear the
+mark that downloading put on the file first:
+
+```powershell
+powershell -NoProfile -Command "Get-ChildItem -File | Unblock-File"
+```
+
+That is all "Unblock" in the file's Properties does. Only a code-signing
+certificate (EV certificates skip SmartScreen immediately, ordinary ones need
+reputation to build up) makes the warning go away for good. If you get one,
+`signtool sign /fd sha256 /f cert.pfx /p <password> rustich.exe` before zipping
+is all it takes.
+
+**The console window.** A release build is a GUI app, so no console opens behind
+the player. To get console output anyway, use one of the terminal modes —
+`rustich.exe --probe tarik`, `rustich.exe --help` or `RUSTICH_DEBUG=1` — which
+attach to the terminal you started them from.
+
+Building it yourself instead needs Rust from [rustup.rs](https://rustup.rs) (the
+default MSVC toolchain) and Visual Studio Build Tools with the "Desktop
+development with C++" workload; `cargo run --release` then works as on macOS,
+and libmpv is found next to the executable or on `PATH`.
 
 Hardware decoding becomes D3D11VA there instead of VideoToolbox; if the OpenGL
 render context cannot be created the player falls back to mpv's own window, and

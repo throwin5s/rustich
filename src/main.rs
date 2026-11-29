@@ -1,3 +1,8 @@
+// On Windows a release build is a GUI app: no console window opens behind the
+// player. Debug builds keep their console, and `attach_console` borrows the
+// parent terminal again for the modes that print something.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ads;
 mod app;
 mod config;
@@ -11,18 +16,25 @@ use std::io::{Read, Write};
 fn main() -> eframe::Result<()> {
     let mut autoplay = None;
     let mut probe = None;
+    let mut help = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--probe" => probe = args.next(),
-            "--help" | "-h" => {
-                print_help();
-                return Ok(());
-            }
+            "--help" | "-h" => help = true,
             other if !other.starts_with('-') => autoplay = Some(other.to_string()),
             _ => {}
         }
+    }
+
+    if help || probe.is_some() || std::env::var_os("RUSTICH_DEBUG").is_some() {
+        attach_console();
+    }
+
+    if help {
+        print_help();
+        return Ok(());
     }
 
     if let Some(channel) = probe {
@@ -44,6 +56,21 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, autoplay.clone())))),
     )
+}
+
+/// Release builds on Windows are GUI apps, so they have no console of their own.
+/// Borrow the terminal that started us when something is going to be printed.
+fn attach_console() {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn print_help() {
