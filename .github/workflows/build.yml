@@ -55,12 +55,13 @@ jobs:
           fi
 
           if ls package/*.dll >/dev/null 2>&1; then
+            dll_name=$(cd package && ls *.dll | head -1)
             {
               echo "libmpv from $(basename "$url" .7z)"
               echo "https://github.com/shinchiro/mpv-winbuild-cmake/releases"
               echo "mpv is GPL-licensed; its source is https://github.com/mpv-player/mpv"
             } > package/LIBMPV-NOTICE.txt
-            dll_note="libmpv is included in this folder (the mpv-2.dll), so there is
+            dll_note="libmpv is included in this folder ($dll_name), so there is
           nothing to install. If Windows ever refuses to load it, a newer one is at
           https://github.com/shinchiro/mpv-winbuild-cmake/releases"
           else
