@@ -34,7 +34,7 @@ jobs:
         run: |
           mkdir -p package
           cp target/release/rustich.exe package/
-          cat > package/READ-ME-FIRST.txt <<'NOTES'
+          cat > package/READ-ME-FIRST.txt <<NOTES
           Rustich - a small, ad-free Twitch player (Windows x64)
           =====================================================
 
@@ -59,10 +59,9 @@ jobs:
           machine - playback still works, and the status line says so.
           Missing-DLL messages list every file name that was looked for.
 
-          Built from SHA_PLACEHOLDER - untested on Windows by the author,
+          Built from ${{ github.sha }} - untested on Windows by the author,
           who has only ever watched the macOS build.
           NOTES
-          sed -i "s/SHA_PLACEHOLDER/${{ github.sha }}/" package/READ-ME-FIRST.txt
           powershell -NoProfile -Command "Compress-Archive -Path package/* -DestinationPath rustich-windows-x64.zip -Force"
 
       - name: Publish release
