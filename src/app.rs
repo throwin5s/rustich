@@ -1,0 +1,649 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::config::Config;
+use crate::mpv::Player;
+use crate::proxy::{Proxy, Snapshot};
+use crate::twitch::{self, Quality, Variant};
+use crate::util::normalize_channel;
+
+const HEADERS: [(&str, &str); 2] = [
+    ("Referer", "https://player.twitch.tv/"),
+    ("Origin", "https://player.twitch.tv"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Loading,
+    Playing,
+}
+
+enum Action {
+    Watch(String),
+    Stop,
+    TogglePause,
+    ToggleMute,
+    Fullscreen(bool),
+    SwitchVariant(usize),
+    ForgetEverything,
+}
+
+struct Playing {
+    channel: String,
+    variants: Vec<Variant>,
+    index: usize,
+    callback: Arc<egui_glow::CallbackFn>,
+    url: String,
+    loaded: bool,
+    paused: bool,
+    buffering: bool,
+}
+
+pub struct App {
+    config: Config,
+    channel_input: String,
+    stage: Stage,
+    player: Option<Player>,
+    proxy: Option<Proxy>,
+    playing: Option<Playing>,
+    resolving: Option<Receiver<(String, Result<Vec<Variant>, String>)>>,
+    error: Option<String>,
+    notice: Option<String>,
+    fullscreen: bool,
+    dirty: bool,
+    last_save: Instant,
+    autoplay: Option<String>,
+    debug: bool,
+    frames: u64,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, autoplay: Option<String>) -> App {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let config = Config::load();
+        let channel_input = config.channel.clone();
+
+        App {
+            config,
+            channel_input,
+            stage: Stage::Idle,
+            player: None,
+            proxy: None,
+            playing: None,
+            resolving: None,
+            error: None,
+            notice: None,
+            fullscreen: false,
+            dirty: false,
+            last_save: Instant::now(),
+            autoplay,
+            debug: std::env::var_os("RUSTICH_DEBUG").is_some(),
+            frames: 0,
+        }
+    }
+
+    fn watch(&mut self, input: String) {
+        let Some(channel) = normalize_channel(&input) else {
+            self.error = Some("that does not look like a channel name".to_string());
+            return;
+        };
+        if self.resolving.is_some() {
+            return;
+        }
+
+        self.stop_playback();
+        self.stage = Stage::Loading;
+        self.error = None;
+        self.notice = None;
+        self.channel_input = channel.clone();
+
+        let (sender, receiver) = mpsc::channel();
+        self.resolving = Some(receiver);
+
+        let auth = self.config.auth.clone();
+        let name = channel.clone();
+        std::thread::spawn(move || {
+            let token = if auth.trim().is_empty() {
+                None
+            } else {
+                Some(auth.as_str())
+            };
+            let result = twitch::resolve(&name, token);
+            let _ = sender.send((name, result));
+        });
+    }
+
+    fn begin(&mut self, channel: String, variants: Vec<Variant>, index: Option<usize>) {
+        let Some(index) = index.or_else(|| self.config.quality.pick(&variants)) else {
+            self.stage = Stage::Idle;
+            self.error = Some("this channel has no playable stream".to_string());
+            return;
+        };
+        let Some(variant) = variants.get(index).cloned() else {
+            self.stage = Stage::Idle;
+            return;
+        };
+
+        let headers = HEADERS
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+
+        let proxy = match Proxy::start(variant.url.clone(), headers, self.config.block_ads) {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                self.stage = Stage::Idle;
+                self.error = Some(err);
+                return;
+            }
+        };
+
+        if self.player.is_none() {
+            match Player::new() {
+                Ok(player) => self.player = Some(player),
+                Err(err) => {
+                    self.stage = Stage::Idle;
+                    self.error = Some(err);
+                    return;
+                }
+            }
+        }
+
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        player.set_volume(self.config.volume as f64);
+        player.set_mute(self.config.muted);
+
+        let url = proxy.url();
+        let callback = player.render_callback();
+
+        self.proxy = Some(proxy);
+        self.playing = Some(Playing {
+            channel: channel.clone(),
+            variants,
+            index,
+            callback,
+            url,
+            loaded: false,
+            paused: false,
+            buffering: true,
+        });
+        self.stage = Stage::Playing;
+        self.error = None;
+
+        self.config.remember(&channel);
+        self.config.channel = channel;
+        self.config.save();
+    }
+
+    fn stop_playback(&mut self) {
+        if let Some(player) = &self.player {
+            player.stop();
+        }
+        self.proxy = None;
+        self.playing = None;
+        self.stage = Stage::Idle;
+    }
+
+    fn stop(&mut self) {
+        self.stop_playback();
+        self.notice = None;
+    }
+
+    /// Loading, playback state mirroring and the occasional config write.
+    fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(channel) = self.autoplay.take() {
+            self.watch(channel);
+        }
+
+        if let Some(receiver) = self.resolving.take() {
+            match receiver.try_recv() {
+                Ok((channel, Ok(variants))) => self.begin(channel, variants, None),
+                Ok((_, Err(err))) => {
+                    self.stage = Stage::Idle;
+                    self.error = Some(err);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.resolving = Some(receiver);
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.stage = Stage::Idle;
+                    self.error = Some("the stream lookup stopped unexpectedly".to_string());
+                }
+            }
+        }
+
+        if self.dirty && self.last_save.elapsed() > Duration::from_millis(700) {
+            self.config.save();
+            self.dirty = false;
+            self.last_save = Instant::now();
+        }
+
+        if self.stage != Stage::Playing {
+            return;
+        }
+        ctx.request_repaint();
+
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+
+        if let Some(playing) = self.playing.as_mut() {
+            if !playing.loaded {
+                if let Some(err) = player.render_error() {
+                    // Could not embed the video: let mpv open its own window.
+                    player.use_own_window();
+                    let _ = player.load(&playing.url);
+                    playing.loaded = true;
+                    self.notice = Some(format!(
+                        "the video is playing in mpv's own window ({err})"
+                    ));
+                } else if player.render_ready() {
+                    if let Err(err) = player.load(&playing.url) {
+                        self.error = Some(err);
+                    }
+                    playing.loaded = true;
+                }
+            }
+        }
+
+        if let Some(playing) = self.playing.as_mut() {
+            playing.paused = player.flag("pause").unwrap_or(playing.paused);
+            playing.buffering = player.flag("paused-for-cache").unwrap_or(false)
+                || player.flag("core-idle").unwrap_or(false);
+        }
+
+        if self.debug {
+            self.frames += 1;
+            if self.frames % 60 == 0 {
+                if let (Some(player), Some(playing)) = (self.player.as_ref(), self.playing.as_ref())
+                {
+                    eprintln!(
+                        "[rustich] frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} render_error={:?}",
+                        player.rendered_frames(),
+                        player.number("width").map(|v| v as u32),
+                        player.number("height").map(|v| v as u32),
+                        player.number("time-pos"),
+                        player.flag("core-idle"),
+                        playing.buffering,
+                        playing.loaded,
+                        player.render_error(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Watch(input) => self.watch(input),
+            Action::Stop => self.stop(),
+            Action::TogglePause => {
+                if let (Some(player), Some(playing)) = (self.player.as_ref(), self.playing.as_mut()) {
+                    let paused = !playing.paused;
+                    player.set_paused(paused);
+                    playing.paused = paused;
+                }
+            }
+            Action::ToggleMute => {
+                self.config.muted = !self.config.muted;
+                if let Some(player) = &self.player {
+                    player.set_mute(self.config.muted);
+                }
+                self.dirty = true;
+            }
+            Action::Fullscreen(on) => {
+                self.fullscreen = on;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            }
+            Action::SwitchVariant(index) => {
+                let next = self
+                    .playing
+                    .as_ref()
+                    .map(|playing| (playing.channel.clone(), playing.variants.clone()));
+                if let Some((channel, variants)) = next {
+                    self.begin(channel, variants, Some(index));
+                }
+            }
+            Action::ForgetEverything => {
+                self.config.recents.clear();
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn ui_home(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(640.0);
+                    ui.heading(egui::RichText::new("rustich").size(34.0));
+                    ui.label(
+                        egui::RichText::new("Twitch in a native player. No browser, no ads.")
+                            .color(egui::Color32::from_gray(155)),
+                    );
+                    ui.add_space(22.0);
+
+                    let mut submit = false;
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.channel_input)
+                                .hint_text("channel name or twitch.tv/channel")
+                                .desired_width(340.0),
+                        );
+                        if edit.changed() {
+                            self.dirty = true;
+                        }
+                        let ready =
+                            self.stage != Stage::Loading && !self.channel_input.trim().is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Watch"))
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if self.stage == Stage::Loading {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("resolving…").color(egui::Color32::from_gray(150)));
+                        }
+                    });
+                    if submit {
+                        *action = Some(Action::Watch(self.channel_input.clone()));
+                    }
+
+                    if !self.config.recents.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(egui::RichText::new("Recent").color(egui::Color32::from_gray(150)));
+                        ui.add_space(4.0);
+
+                        let recents = self.config.recents.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for name in recents {
+                                if ui.button(&name).clicked() {
+                                    *action = Some(Action::Watch(name));
+                                }
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .small_button("clear")
+                                .on_hover_text("forget the recent channels")
+                                .clicked()
+                            {
+                                *action = Some(Action::ForgetEverything);
+                            }
+                        });
+                    }
+
+                    ui.add_space(22.0);
+                    egui::CollapsingHeader::new("Settings")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Quality");
+                                egui::ComboBox::from_id_salt("home-quality")
+                                    .selected_text(self.config.quality.label())
+                                    .show_ui(ui, |ui| {
+                                        for quality in Quality::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.config.quality,
+                                                    quality,
+                                                    quality.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+
+                            if ui
+                                .checkbox(&mut self.config.block_ads, "Skip ad breaks")
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label("Volume");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.volume, 0.0..=100.0)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty = true;
+                                    if let Some(player) = &self.player {
+                                        player.set_volume(self.config.volume as f64);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Twitch account token (optional)")
+                                    .color(egui::Color32::from_gray(150)),
+                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.auth)
+                                        .password(true)
+                                        .desired_width(380.0)
+                                        .hint_text("OAuth token — Turbo and subs get served fewer ads"),
+                                )
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "Saved in ~/Library/Application Support/Rustich/config.conf",
+                                )
+                                .small()
+                                .color(egui::Color32::from_gray(110)),
+                            );
+                        });
+
+                    ui.add_space(18.0);
+
+                    if let Some(error) = &self.error {
+                        ui.colored_label(egui::Color32::from_rgb(240, 110, 110), error);
+                    } else if let Some(notice) = &self.notice {
+                        ui.label(egui::RichText::new(notice).color(egui::Color32::from_gray(150)));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Playback happens in mpv's decoder: a few hundred MB instead of a browser tab.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_gray(110)),
+                    );
+                });
+            });
+        });
+    }
+
+    fn ui_player(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
+        let Some(mut playing) = self.playing.take() else {
+            self.stage = Stage::Idle;
+            return;
+        };
+
+        let ctx = root.ctx().clone();
+        let snapshot = self.proxy.as_ref().map(Proxy::snapshot).unwrap_or_default();
+        let fullscreen = ctx
+            .input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.fullscreen);
+        self.fullscreen = fullscreen;
+
+        root.painter().add(egui::PaintCallback {
+            rect: ctx.content_rect(),
+            callback: playing.callback.clone(),
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            *action = Some(Action::TogglePause);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            *action = Some(Action::ToggleMute);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            *action = Some(Action::Fullscreen(!fullscreen));
+        }
+
+        ui_badge(&ctx, &playing, &snapshot);
+
+        let pointer_at_bottom = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|pos| pos.y > ctx.content_rect().bottom() - 150.0)
+            .unwrap_or(false);
+
+        if !fullscreen || pointer_at_bottom {
+            ui_bar(&ctx, &mut playing, &snapshot, action);
+        }
+
+        self.playing = Some(playing);
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut action: Option<Action> = None;
+        match self.stage {
+            Stage::Playing => self.ui_player(ui, &mut action),
+            _ => self.ui_home(ui, &mut action),
+        }
+
+        if let Some(action) = action {
+            self.apply(ui.ctx(), action);
+        }
+    }
+}
+
+fn ui_badge(ctx: &egui::Context, playing: &Playing, snapshot: &Snapshot) {
+    egui::Area::new(egui::Id::unique("rustich-badge"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(150))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&playing.channel).strong());
+                        let (text, color) = status_text(playing, snapshot);
+                        ui.label(egui::RichText::new(text).color(color));
+                    });
+                });
+        });
+}
+
+fn status_text(playing: &Playing, snapshot: &Snapshot) -> (String, egui::Color32) {
+    if let Some(error) = &snapshot.error {
+        return (error.clone(), egui::Color32::from_rgb(240, 110, 110));
+    }
+    if snapshot.ad_break {
+        return (
+            "skipping ads".to_string(),
+            egui::Color32::from_rgb(250, 200, 90),
+        );
+    }
+    if playing.buffering {
+        return (
+            "buffering…".to_string(),
+            egui::Color32::from_gray(180),
+        );
+    }
+    ("live".to_string(), egui::Color32::from_rgb(120, 220, 140))
+}
+
+fn ui_bar(
+    ctx: &egui::Context,
+    playing: &mut Playing,
+    snapshot: &Snapshot,
+    action: &mut Option<Action>,
+) {
+    egui::Area::new(egui::Id::unique("rustich-bar"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(205))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        if ui
+                            .button(if playing.paused { "Play" } else { "Pause" })
+                            .clicked()
+                        {
+                            *action = Some(Action::TogglePause);
+                        }
+
+                        if ui.button("Mute").clicked() {
+                            *action = Some(Action::ToggleMute);
+                        }
+
+                        let current = playing
+                            .variants
+                            .get(playing.index)
+                            .map(|variant| variant.label.clone())
+                            .unwrap_or_else(|| "?".to_string());
+                        egui::ComboBox::from_id_salt("rustich-variant")
+                            .selected_text(current)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (index, variant) in playing.variants.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(index == playing.index, &variant.label)
+                                        .clicked()
+                                        && index != playing.index
+                                    {
+                                        *action = Some(Action::SwitchVariant(index));
+                                    }
+                                }
+                            });
+
+                        let fullscreen = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+                        if ui
+                            .button(if fullscreen { "Fullscreen" } else { "Window" })
+                            .clicked()
+                        {
+                            *action = Some(Action::Fullscreen(fullscreen));
+                        }
+
+                        if ui.button("Stop").clicked() {
+                            *action = Some(Action::Stop);
+                        }
+
+                        if snapshot.ad_break {
+                            ui.label(
+                                egui::RichText::new("ad break skipped")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(250, 200, 90)),
+                            );
+                        }
+                    });
+                });
+        });
+}

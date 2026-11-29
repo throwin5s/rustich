@@ -1,0 +1,174 @@
+mod ads;
+mod app;
+mod config;
+mod mpv;
+mod proxy;
+mod twitch;
+mod util;
+
+use std::io::{Read, Write};
+
+fn main() -> eframe::Result<()> {
+    let mut autoplay = None;
+    let mut probe = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--probe" => probe = args.next(),
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            other if !other.starts_with('-') => autoplay = Some(other.to_string()),
+            _ => {}
+        }
+    }
+
+    if let Some(channel) = probe {
+        probe_channel(&channel);
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1040.0, 660.0])
+            .with_min_inner_size([560.0, 420.0])
+            .with_title("Rustich"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Rustich",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, autoplay.clone())))),
+    )
+}
+
+fn print_help() {
+    println!("rustich - a small, ad-free Twitch player");
+    println!();
+    println!("usage: rustich [channel]          open the player, optionally already watching a channel");
+    println!("       rustich --probe <channel>  resolve a channel and show what would be played");
+}
+
+/// Prints what the app would play for a channel: the variants, the playlist the
+/// local proxy serves, and a segment fetched back through that proxy.
+fn probe_channel(input: &str) {
+    let Some(channel) = util::normalize_channel(input) else {
+        println!("not a channel name: {input}");
+        return;
+    };
+
+    println!("resolving {channel} …");
+    let variants = match twitch::resolve(&channel, auth_token().as_deref()) {
+        Ok(variants) => variants,
+        Err(err) => {
+            println!("error: {err}");
+            return;
+        }
+    };
+
+    for (index, variant) in variants.iter().enumerate() {
+        println!(
+            "  [{index}] {:<12} {:>6} kbit",
+            variant.label,
+            variant.bandwidth / 1000
+        );
+    }
+
+    let Some(chosen) = variants.first() else {
+        println!("no playable variant");
+        return;
+    };
+
+    let headers = vec![
+        (
+            "Referer".to_string(),
+            "https://player.twitch.tv/".to_string(),
+        ),
+        (
+            "Origin".to_string(),
+            "https://player.twitch.tv".to_string(),
+        ),
+    ];
+
+    let proxy = match proxy::Proxy::start(chosen.url.clone(), headers, true) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            println!("error: {err}");
+            return;
+        }
+    };
+
+    let snapshot = proxy.snapshot();
+    println!(
+        "proxy on 127.0.0.1:{} — live: {}, skipping ads: {}, error: {:?}",
+        proxy.port, snapshot.live, snapshot.ad_break, snapshot.error
+    );
+
+    let playlist = proxy.playlist();
+    let tags: Vec<&str> = playlist
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    let segments: Vec<&str> = playlist
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    println!(
+        "served playlist: {} tags, {} segments",
+        tags.len(),
+        segments.len()
+    );
+    for tag in tags.iter().take(5) {
+        println!("  {tag}");
+    }
+    if let Some(last) = segments.last() {
+        println!("  {last}");
+    }
+
+    let (status, body) = http_get(proxy.port, "/playlist.m3u8");
+    println!("GET /playlist.m3u8 -> {status}, {} bytes", body.len());
+
+    if let Some(id) = segments.last().and_then(|line| line.rsplit('/').next()) {
+        let (status, body) = http_get(proxy.port, &format!("/seg/{id}"));
+        println!("GET /seg/{id} -> {status}, {} bytes", body.len());
+    }
+}
+
+fn http_get(port: u16, path: &str) -> (String, Vec<u8>) {
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return ("connection failed".to_string(), Vec::new());
+    };
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return ("write failed".to_string(), Vec::new());
+    }
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .unwrap_or("no status")
+        .trim()
+        .to_string();
+    (status, raw[split..].to_vec())
+}
+
+fn auth_token() -> Option<String> {
+    let config = config::Config::load();
+    if config.auth.trim().is_empty() {
+        None
+    } else {
+        Some(config.auth)
+    }
+}

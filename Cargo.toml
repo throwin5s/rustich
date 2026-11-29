@@ -1,0 +1,18 @@
+[package]
+name = "rustich"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny, ad-free Twitch player for macOS"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+egui_glow = "0.37"
+glow = "0.17"
+ureq = "2.12"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
