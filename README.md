@@ -129,16 +129,23 @@ you; *release page* opens the download and you rebuild from source.
 
 ## Fonts
 
-The UI uses the system font: SF Pro on macOS (`/System/Library/Fonts/SFNS.ttf`)
-and Segoe UI Variable on Windows, with egui's bundled fonts kept behind it for
-emoji and anything the system font does not cover.
+macOS renders with **SF Pro**, taken from the system at
+`/System/Library/Fonts/SFNS.ttf` — nothing is redistributed.
 
-SF Pro does not exist on Windows and Apple's licence does not allow shipping it
-with an application, so the release cannot include it. If you own a copy, drop
-it into the settings folder's `fonts/` directory — `%APPDATA%\Rustich\fonts`
-on Windows, `~/Library/Application Support/Rustich/fonts` on macOS — and it
-becomes the UI font (any `.ttf` or `.otf` there wins over the system font,
-alphabetically first if there are several).
+SF Pro exists nowhere else, and Apple's licence allows it only on Apple
+platforms and forbids shipping it with an application, so it cannot be bundled
+in these releases (the repository is public, so that would be redistributing it).
+Windows and Linux therefore get **Inter**, bundled under the SIL Open Font
+License (`assets/Inter.ttf`, licence in `assets/Inter-LICENSE.txt` and in the
+release zip), which is the usual open stand-in for SF Pro — same tall x-height
+and tight spacing, close enough that most people do not spot the swap.
+
+A font you drop into `<settings>/fonts/` still beats both:
+`%APPDATA%\Rustich\fonts` on Windows,
+`~/Library/Application Support/Rustich/fonts` on macOS and
+`~/.config/rustich/fonts` on Linux — any `.ttf` or `.otf` there becomes the UI
+font, alphabetically first if there are several. That is the only way to get
+real SF Pro on Windows, and it needs a copy you are licensed to use.
 
 ## Chat and emotes
 

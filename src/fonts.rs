@@ -1,19 +1,21 @@
 //! The UI font.
 //!
-//! Each platform's own system font is used rather than bundling one: on macOS
-//! that is SF Pro (`/System/Library/Fonts/SFNS.ttf`), on Windows Segoe UI
-//! Variable, on Linux Noto Sans. egui's bundled fonts stay behind them in the
-//! family list, so emoji and anything the system font does not cover still
-//! render.
+//! macOS renders with SF Pro, taken from the system (`/System/Library/Fonts/SFNS.ttf`)
+//! so nothing is redistributed. SF Pro exists nowhere else and Apple's licence
+//! keeps it on Apple platforms, so Windows and Linux get **Inter**, bundled
+//! under the SIL Open Font License (`assets/Inter.ttf`) — the usual open
+//! stand-in for SF Pro. egui's fonts stay behind them in the family list so
+//! emoji and anything the font lacks still render.
 //!
-//! Apple's licence does not allow shipping SF Pro with an application, and
-//! Windows does not have it, so `install` also picks up any `.ttf`/`.otf` the
-//! user drops into `<settings>/fonts/` — that is how to get SF Pro on Windows.
+//! A `.ttf`/`.otf` dropped into `<settings>/fonts/` wins over all of it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
+
+/// Inter (SIL Open Font License 1.1), for platforms without SF Pro.
+const INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
 
 /// The font that ended up being used, for `RUSTICH_DEBUG`.
 pub fn install(ctx: &egui::Context) -> Option<String> {
@@ -40,15 +42,40 @@ pub fn install(ctx: &egui::Context) -> Option<String> {
 }
 
 fn load() -> Option<(String, String, Vec<u8>)> {
-    for path in user_fonts().into_iter().chain(system_fonts()) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if !bytes.is_empty() {
-                let shown = path.display().to_string();
-                return Some((format!("ui:{shown}"), shown, bytes));
+    for path in user_fonts() {
+        if let Some(font) = read_font(&path) {
+            return Some(font);
+        }
+    }
+
+    // SF Pro is macOS-only, and it is the real thing there.
+    if cfg!(target_os = "macos") {
+        for path in system_fonts() {
+            if let Some(font) = read_font(&path) {
+                return Some(font);
             }
         }
     }
-    None
+
+    Some(bundled())
+}
+
+fn read_font(path: &Path) -> Option<(String, String, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let shown = path.display().to_string();
+    Some((format!("ui:{shown}"), shown, bytes))
+}
+
+fn bundled() -> (String, String, Vec<u8>) {
+    (
+        "ui:inter".to_string(),
+        "Inter (bundled, SIL OFL)".to_string(),
+        INTER.to_vec(),
+    )
 }
 
 /// Fonts the user dropped into the settings folder, alphabetically first wins.

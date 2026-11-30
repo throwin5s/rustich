@@ -113,6 +113,9 @@ jobs:
           only ever watched the macOS build.
           NOTES
 
+          # The bundled Inter font travels with its licence.
+          cp assets/Inter-LICENSE.txt package/Inter-OFL.txt
+
           ls -la package
 
       - name: Zip
