@@ -170,6 +170,14 @@ impl Proxy {
         }
     }
 
+    /// Turns ad stripping on or off without rebuilding the player: the next
+    /// playlist reload picks it up.
+    pub fn set_strip_ads(&self, strip: bool) {
+        if let Ok(mut inner) = self.shared.inner.lock() {
+            inner.strip_ads = strip;
+        }
+    }
+
     /// The playlist currently being served, for `--probe`.
     pub fn playlist(&self) -> String {
         match self.shared.inner.lock() {

@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::mpv::Player;
 use crate::proxy::{Proxy, Snapshot};
 use crate::stats::{self, Stats};
+use crate::theme;
 use crate::twitch::{self, Quality, Variant};
 use crate::update::{self, Release};
 use crate::util::normalize_channel;
@@ -44,7 +45,10 @@ enum Action {
     Next(bool),
     ToggleChat,
     Volume(f32),
+    Quality(Quality),
+    BlockAds(bool),
     ToggleStats,
+    ToggleSettings,
     CheckUpdates,
     DownloadUpdate,
     OpenRelease,
@@ -87,6 +91,7 @@ pub struct App {
     last_painted: u64,
     view: View,
     stats_open: bool,
+    settings_open: bool,
     stats: Stats,
     awake: KeepAwake,
     watch_at: Instant,
@@ -98,7 +103,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, autoplay: Option<String>) -> App {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        crate::theme::apply(&cc.egui_ctx);
 
         if let Some(font) = crate::fonts::install(&cc.egui_ctx) {
             if std::env::var_os("RUSTICH_DEBUG").is_some() {
@@ -112,6 +117,7 @@ impl App {
         let mut app = App {
             view: View::Watch,
             stats_open: false,
+            settings_open: false,
             stats: Stats::load(),
             awake: KeepAwake::new(),
             watch_at: Instant::now(),
@@ -616,6 +622,27 @@ impl App {
             }
             Action::ResetStats => self.stats.clear(),
             Action::ToggleStats => self.stats_open = !self.stats_open,
+            Action::ToggleSettings => self.settings_open = !self.settings_open,
+            Action::Quality(quality) => {
+                self.config.quality = quality;
+                self.dirty = true;
+                // A different quality is a different playlist, so the stream is
+                // brought back on the new variant rather than waiting.
+                let restart = self
+                    .playing
+                    .as_ref()
+                    .map(|playing| (playing.channel.clone(), playing.variants.clone()));
+                if let Some((channel, variants)) = restart {
+                    self.begin(channel, variants, None);
+                }
+            }
+            Action::BlockAds(strip) => {
+                self.config.block_ads = strip;
+                self.dirty = true;
+                if let Some(proxy) = &self.proxy {
+                    proxy.set_strip_ads(strip);
+                }
+            }
             Action::ForgetEverything => {
                 self.config.recents.clear();
                 self.dirty = true;
@@ -633,14 +660,12 @@ impl App {
                 "{} in total",
                 stats::format_duration(self.stats.total_millis())
             ))
-            .color(egui::Color32::from_gray(155)),
+            .color(theme::MUTED),
         );
         ui.add_space(10.0);
 
         if rows.is_empty() {
-            ui.label(
-                egui::RichText::new("Nothing watched yet.").color(egui::Color32::from_gray(140)),
-            );
+            ui.label(egui::RichText::new("Nothing watched yet.").color(theme::MUTED));
             return;
         }
 
@@ -675,241 +700,283 @@ impl App {
         ui.label(
             egui::RichText::new("Time counts while a stream plays and is not paused or buffering.")
                 .small()
-                .color(egui::Color32::from_gray(110)),
+                .color(theme::FAINT),
+        );
+    }
+
+    /// Settings, shared by the home screen and the panel over a stream.
+    fn settings_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        theme::section(ui, "PLAYBACK");
+
+        egui::Grid::new("rustich-settings-playback")
+            .num_columns(2)
+            .spacing([14.0, 9.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Quality").color(theme::MUTED));
+                let mut chosen = self.config.quality;
+                egui::ComboBox::from_id_salt("settings-quality")
+                    .selected_text(chosen.label())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for quality in Quality::ALL {
+                            ui.selectable_value(&mut chosen, quality, quality.label());
+                        }
+                    });
+                if chosen != self.config.quality {
+                    *action = Some(Action::Quality(chosen));
+                }
+                ui.end_row();
+
+                ui.label(egui::RichText::new("Ads").color(theme::MUTED));
+                if ui
+                    .checkbox(&mut self.config.block_ads, "Skip ad breaks")
+                    .on_hover_text("applies on the next playlist reload")
+                    .changed()
+                {
+                    *action = Some(Action::BlockAds(self.config.block_ads));
+                }
+                ui.end_row();
+            });
+
+        theme::section(ui, "CHAT");
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.config.animate_emotes, "Animated emotes")
+                .on_hover_text("7TV and BTTV emotes move instead of holding still")
+                .changed()
+            {
+                self.dirty = true;
+            }
+            if ui
+                .checkbox(&mut self.config.animate_messages, "Fade in new lines")
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+
+        theme::section(ui, "SOUND");
+        if ui
+            .add(
+                egui::Slider::new(&mut self.config.volume, 0.0..=100.0)
+                    .suffix("%")
+                    .show_value(true),
+            )
+            .changed()
+        {
+            self.dirty = true;
+            if let Some(player) = &self.player {
+                player.set_volume(self.config.volume as f64);
+            }
+        }
+
+        theme::section(ui, "ACCOUNT");
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.config.auth)
+                    .password(true)
+                    .hint_text("Twitch OAuth token (optional)")
+                    .desired_width(f32::INFINITY),
+            )
+            .on_hover_text("Turbo and subscribers are served fewer ads by Twitch itself")
+            .changed()
+        {
+            self.dirty = true;
+        }
+
+        theme::section(ui, "UPDATES");
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.config.auto_update, "Check on launch")
+                .changed()
+            {
+                self.dirty = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("check now").clicked() {
+                    *action = Some(Action::CheckUpdates);
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(&self.update_status)
+                .small()
+                .color(theme::MUTED),
+        );
+
+        let newer = self
+            .release
+            .as_ref()
+            .map(|release| update::newer(&release.version, update::current()))
+            .unwrap_or(false);
+        if newer {
+            ui.horizontal(|ui| {
+                if self
+                    .release
+                    .as_ref()
+                    .map(|release| release.asset.is_some())
+                    .unwrap_or(false)
+                    && ui
+                        .add(egui::Button::new("Download and install").fill(theme::ACCENT))
+                        .clicked()
+                {
+                    *action = Some(Action::DownloadUpdate);
+                }
+                if ui.button("release page").clicked() {
+                    *action = Some(Action::OpenRelease);
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!("Kept in {}", config_hint()))
+                .small()
+                .color(theme::FAINT),
         );
     }
 
     fn ui_home(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
-        egui::CentralPanel::default().show(root, |ui| {
-            ui.add_space(28.0);
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(640.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.view == View::Watch, "Watch")
-                            .clicked()
-                        {
-                            self.view = View::Watch;
-                        }
-                        if ui
-                            .selectable_label(self.view == View::Stats, "Stats")
-                            .clicked()
-                        {
-                            self.view = View::Stats;
-                        }
-                    });
-                    ui.add_space(14.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BACKGROUND))
+            .show(root, |ui| {
+                let width = 560.0_f32.min(ui.available_width() - 32.0).max(300.0);
+                let margin = ((ui.available_width() - width) / 2.0).max(16.0);
 
-                    if self.view == View::Stats {
-                        ui.heading(egui::RichText::new("Watch time").size(26.0));
-                        ui.add_space(10.0);
-                        self.stats_panel(ui, action);
-                        return;
-                    }
+                ui.add_space(34.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(margin);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
 
-                    ui.heading(egui::RichText::new("rustich").size(34.0));
-                    ui.label(
-                        egui::RichText::new("Twitch in a native player. No browser, no ads.")
-                            .color(egui::Color32::from_gray(155)),
-                    );
-                    ui.add_space(22.0);
-
-                    let mut submit = false;
-                    ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.channel_input)
-                                .hint_text("channel name or twitch.tv/channel")
-                                .desired_width(340.0),
-                        );
-                        if edit.changed() {
-                            self.dirty = true;
-                        }
-                        let ready =
-                            self.stage != Stage::Loading && !self.channel_input.trim().is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Watch"))
-                            .clicked()
-                        {
-                            submit = true;
-                        }
-                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        if self.stage == Stage::Loading {
-                            ui.spinner();
-                            ui.label(egui::RichText::new("resolving…").color(egui::Color32::from_gray(150)));
-                        }
-                    });
-                    if submit {
-                        *action = Some(Action::Watch(self.channel_input.clone()));
-                    }
-
-                    if !self.config.recents.is_empty() {
-                        ui.add_space(20.0);
-                        ui.label(egui::RichText::new("Recent").color(egui::Color32::from_gray(150)));
-                        ui.add_space(4.0);
-
-                        let recents = self.config.recents.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            for name in recents {
-                                if ui.button(&name).clicked() {
-                                    *action = Some(Action::Watch(name));
-                                }
-                            }
-                            ui.add_space(6.0);
-                            if ui
-                                .small_button("clear")
-                                .on_hover_text("forget the recent channels")
-                                .clicked()
-                            {
-                                *action = Some(Action::ForgetEverything);
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("rustich").size(30.0).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .selectable_label(self.view == View::Stats, "Stats")
+                                        .clicked()
+                                    {
+                                        self.view = View::Stats;
+                                    }
+                                    if ui
+                                        .selectable_label(self.view == View::Watch, "Watch")
+                                        .clicked()
+                                    {
+                                        self.view = View::Watch;
+                                    }
+                                },
+                            );
                         });
-                    }
+                        ui.label(
+                            egui::RichText::new("Twitch in a native window — no browser, no ads.")
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(22.0);
 
-                    ui.add_space(22.0);
-                    egui::CollapsingHeader::new("Settings")
-                        .default_open(false)
-                        .show(ui, |ui| {
+                        if self.view == View::Stats {
+                            self.stats_panel(ui, action);
+                            return;
+                        }
+
+                        let mut submit = false;
+                        theme::card().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("Quality");
-                                egui::ComboBox::from_id_salt("home-quality")
-                                    .selected_text(self.config.quality.label())
-                                    .show_ui(ui, |ui| {
-                                        for quality in Quality::ALL {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.config.quality,
-                                                    quality,
-                                                    quality.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.dirty = true;
-                                            }
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.channel_input)
+                                        .hint_text("channel or twitch.tv/channel")
+                                        .desired_width((ui.available_width() - 96.0).max(120.0)),
+                                );
+                                if edit.changed() {
+                                    self.dirty = true;
+                                }
+
+                                let ready = self.stage != Stage::Loading
+                                    && !self.channel_input.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        ready,
+                                        egui::Button::new(egui::RichText::new("Watch").strong())
+                                            .fill(theme::ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    submit = true;
+                                }
+                                if edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit = true;
+                                }
+                                if self.stage == Stage::Loading {
+                                    ui.spinner();
+                                }
+                            });
+                        });
+                        if submit {
+                            *action = Some(Action::Watch(self.channel_input.clone()));
+                        }
+
+                        if !self.config.recents.is_empty() {
+                            ui.add_space(18.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Recent").small().color(theme::FAINT));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("clear")
+                                            .on_hover_text("forget the recent channels")
+                                            .clicked()
+                                        {
+                                            *action = Some(Action::ForgetEverything);
                                         }
-                                    });
+                                    },
+                                );
                             });
 
-                            if ui
-                                .checkbox(&mut self.config.block_ads, "Skip ad breaks")
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-
-                            if ui
-                                .checkbox(&mut self.config.animate_emotes, "Animate chat emotes")
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-
-                            if ui
-                                .checkbox(
-                                    &mut self.config.animate_messages,
-                                    "Fade in new chat lines",
-                                )
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-
-                            ui.horizontal(|ui| {
-                                ui.label("Volume");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut self.config.volume, 0.0..=100.0)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    self.dirty = true;
-                                    if let Some(player) = &self.player {
-                                        player.set_volume(self.config.volume as f64);
+                            let recents = self.config.recents.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                for name in recents {
+                                    if ui
+                                        .add(egui::Button::new(name.clone()).fill(theme::CARD))
+                                        .clicked()
+                                    {
+                                        *action = Some(Action::Watch(name));
                                     }
                                 }
                             });
+                        }
 
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("Twitch account token (optional)")
-                                    .color(egui::Color32::from_gray(150)),
-                            );
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.config.auth)
-                                        .password(true)
-                                        .desired_width(380.0)
-                                        .hint_text("OAuth token — Turbo and subs get served fewer ads"),
-                                )
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-                            ui.label(
-                                egui::RichText::new(
-                                    "Saved in ~/Library/Application Support/Rustich/config.conf",
-                                )
-                                .small()
-                                .color(egui::Color32::from_gray(110)),
-                            );
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.label(egui::RichText::new("Updates").color(egui::Color32::from_gray(150)));
-                            ui.label(
-                                egui::RichText::new(&self.update_status)
-                                    .small()
-                                    .color(egui::Color32::from_gray(160)),
-                            );
-                            if ui
-                                .checkbox(&mut self.config.auto_update, "Check on launch")
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.small_button("check now").clicked() {
-                                    *action = Some(Action::CheckUpdates);
-                                }
-                                if ui.small_button("release page").clicked() {
-                                    *action = Some(Action::OpenRelease);
-                                }
-                                if self
-                                    .release
-                                    .as_ref()
-                                    .map(|release| release.asset.is_some()
-                                        && update::newer(&release.version, update::current()))
-                                    .unwrap_or(false)
-                                    && ui.button("Download and install").clicked()
-                                {
-                                    *action = Some(Action::DownloadUpdate);
-                                }
-                            });
+                        ui.add_space(16.0);
+                        theme::card().show(ui, |ui| {
+                            egui::CollapsingHeader::new(egui::RichText::new("Settings").strong())
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    self.settings_panel(ui, action);
+                                });
                         });
 
-                    ui.add_space(18.0);
+                        ui.add_space(14.0);
 
-                    if let Some(error) = &self.error {
-                        ui.colored_label(egui::Color32::from_rgb(240, 110, 110), error);
-                    } else if let Some(notice) = &self.notice {
-                        ui.label(egui::RichText::new(notice).color(egui::Color32::from_gray(150)));
-                    }
+                        if let Some(error) = &self.error {
+                            ui.colored_label(theme::DANGER, error);
+                        } else if let Some(notice) = &self.notice {
+                            ui.label(egui::RichText::new(notice).color(theme::MUTED));
+                        }
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Playback happens in mpv's decoder: a few hundred MB instead of a browser tab.",
-                        )
-                        .small()
-                        .color(egui::Color32::from_gray(110)),
-                    );
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "mpv does the decoding, so this sits near 200 MB instead of a browser tab's gigabyte.",
+                            )
+                            .small()
+                            .color(theme::FAINT),
+                        );
+                    });
                 });
             });
-        });
     }
 
     fn ui_player(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
@@ -945,6 +1012,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::S)) {
             *action = Some(Action::ToggleStats);
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
+            *action = Some(Action::ToggleSettings);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
             let back = ctx.input(|i| i.modifiers.shift);
             *action = Some(Action::Next(!back));
@@ -952,21 +1022,38 @@ impl App {
 
         ui_badge(&ctx, &playing, &snapshot);
 
-        // Stats on top of the stream, so looking at them does not stop it.
         if self.stats_open {
             let mut open = true;
             egui::Window::new("Watch time")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(330.0)
+                .default_width(340.0)
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
                 .show(&ctx, |ui| {
-                    ui.set_max_width(360.0);
+                    ui.set_max_width(380.0);
                     self.stats_panel(ui, action);
                 });
             if !open {
                 self.stats_open = false;
+            }
+        }
+
+        // The same settings as the home screen, over the stream.
+        if self.settings_open {
+            let mut open = true;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(390.0)
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 64.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    self.settings_panel(ui, action);
+                });
+            if !open {
+                self.settings_open = false;
             }
         }
 
@@ -975,16 +1062,13 @@ impl App {
                 let width = 320.0;
                 let height = (ctx.content_rect().height() - 150.0).max(120.0);
                 egui::Area::new(egui::Id::unique("rustich-chat"))
-                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
                     .show(&ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_black_alpha(225))
-                            .inner_margin(egui::Margin::symmetric(8, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(width);
-                                ui.set_max_height(height);
-                                chat.ui(ui);
-                            });
+                        theme::overlay().show(ui, |ui| {
+                            ui.set_width(width);
+                            ui.set_max_height(height);
+                            chat.ui(ui);
+                        });
                     });
             }
         }
@@ -1008,7 +1092,15 @@ impl App {
             .unwrap_or(false);
 
         if !fullscreen || pointer_at_bottom {
-            ui_bar(&ctx, &mut playing, &snapshot, &mut self.config.volume, action);
+            let toggles = (self.chat_open, self.stats_open, self.settings_open);
+            ui_bar(
+                &ctx,
+                &mut playing,
+                &snapshot,
+                &mut self.config.volume,
+                toggles,
+                action,
+            );
         }
 
         self.playing = Some(playing);
@@ -1038,36 +1130,41 @@ fn ui_badge(ctx: &egui::Context, playing: &Playing, snapshot: &Snapshot) {
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 14.0))
         .interactable(false)
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(egui::Color32::from_black_alpha(150))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&playing.channel).strong());
-                        let (text, color) = status_text(playing, snapshot);
-                        ui.label(egui::RichText::new(text).color(color));
-                    });
+            theme::overlay().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (text, color) = status_text(playing, snapshot);
+
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, color);
+
+                    ui.label(egui::RichText::new(&playing.channel).strong());
+                    if let Some(variant) = playing.variants.get(playing.index) {
+                        ui.label(
+                            egui::RichText::new(variant.label.clone())
+                                .small()
+                                .color(theme::FAINT),
+                        );
+                    }
+                    if !text.is_empty() {
+                        ui.label(egui::RichText::new(text).small().color(color));
+                    }
                 });
+            });
         });
 }
 
 fn status_text(playing: &Playing, snapshot: &Snapshot) -> (String, egui::Color32) {
     if let Some(error) = &snapshot.error {
-        return (error.clone(), egui::Color32::from_rgb(240, 110, 110));
+        return (error.clone(), theme::DANGER);
     }
     if snapshot.ad_break {
-        return (
-            "skipping ads".to_string(),
-            egui::Color32::from_rgb(250, 200, 90),
-        );
+        return ("skipping ads".to_string(), theme::WARN);
     }
     if playing.buffering {
-        return (
-            "buffering…".to_string(),
-            egui::Color32::from_gray(180),
-        );
+        return ("buffering…".to_string(), theme::MUTED);
     }
-    ("live".to_string(), egui::Color32::from_rgb(120, 220, 140))
+    ("live".to_string(), theme::LIVE)
 }
 
 fn ui_bar(
@@ -1075,95 +1172,112 @@ fn ui_bar(
     playing: &mut Playing,
     snapshot: &Snapshot,
     volume: &mut f32,
+    toggles: (bool, bool, bool),
     action: &mut Option<Action>,
 ) {
+    let (chat_open, stats_open, settings_open) = toggles;
+
     egui::Area::new(egui::Id::unique("rustich-bar"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(egui::Color32::from_black_alpha(205))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+            theme::overlay().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                        if ui
-                            .button(if playing.paused { "Play" } else { "Pause" })
-                            .clicked()
-                        {
-                            *action = Some(Action::TogglePause);
-                        }
+                    if ui
+                        .button(if playing.paused { "Play" } else { "Pause" })
+                        .on_hover_text("Space")
+                        .clicked()
+                    {
+                        *action = Some(Action::TogglePause);
+                    }
 
-                        if ui.button("Mute").clicked() {
-                            *action = Some(Action::ToggleMute);
-                        }
+                    if ui.button("Mute").on_hover_text("M").clicked() {
+                        *action = Some(Action::ToggleMute);
+                    }
 
-                        ui.spacing_mut().slider_width = 84.0;
-                        if ui
-                            .add(
-                                egui::Slider::new(volume, 0.0..=100.0)
-                                    .show_value(false)
-                                    .text(""),
-                            )
-                            .changed()
-                        {
-                            *action = Some(Action::Volume(*volume));
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{volume:.0}"))
-                                .small()
-                                .color(egui::Color32::from_gray(170)),
-                        );
+                    ui.spacing_mut().slider_width = 84.0;
+                    if ui
+                        .add(egui::Slider::new(volume, 0.0..=100.0).show_value(false))
+                        .changed()
+                    {
+                        *action = Some(Action::Volume(*volume));
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{volume:.0}"))
+                            .small()
+                            .color(theme::FAINT),
+                    );
 
-                        let current = playing
-                            .variants
-                            .get(playing.index)
-                            .map(|variant| variant.label.clone())
-                            .unwrap_or_else(|| "?".to_string());
-                        egui::ComboBox::from_id_salt("rustich-variant")
-                            .selected_text(current)
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
-                                for (index, variant) in playing.variants.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(index == playing.index, &variant.label)
-                                        .clicked()
-                                        && index != playing.index
-                                    {
-                                        *action = Some(Action::SwitchVariant(index));
-                                    }
+                    ui.separator();
+
+                    let current = playing
+                        .variants
+                        .get(playing.index)
+                        .map(|variant| variant.label.clone())
+                        .unwrap_or_else(|| "?".to_string());
+                    egui::ComboBox::from_id_salt("rustich-variant")
+                        .selected_text(current)
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for (index, variant) in playing.variants.iter().enumerate() {
+                                if ui
+                                    .selectable_label(index == playing.index, &variant.label)
+                                    .clicked()
+                                    && index != playing.index
+                                {
+                                    *action = Some(Action::SwitchVariant(index));
                                 }
-                            });
+                            }
+                        });
 
-                        if ui.button("Chat").clicked() {
-                            *action = Some(Action::ToggleChat);
-                        }
+                    ui.separator();
 
-                        if ui.button("Stats").clicked() {
-                            *action = Some(Action::ToggleStats);
-                        }
+                    if ui
+                        .selectable_label(chat_open, "Chat")
+                        .on_hover_text("C")
+                        .clicked()
+                    {
+                        *action = Some(Action::ToggleChat);
+                    }
+                    if ui
+                        .selectable_label(stats_open, "Stats")
+                        .on_hover_text("S")
+                        .clicked()
+                    {
+                        *action = Some(Action::ToggleStats);
+                    }
+                    if ui
+                        .selectable_label(settings_open, "Settings")
+                        .on_hover_text(",")
+                        .clicked()
+                    {
+                        *action = Some(Action::ToggleSettings);
+                    }
 
-                        let fullscreen = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
-                        if ui
-                            .button(if fullscreen { "Fullscreen" } else { "Window" })
-                            .clicked()
-                        {
-                            *action = Some(Action::Fullscreen(fullscreen));
-                        }
+                    ui.separator();
 
-                        if ui.button("Stop").clicked() {
-                            *action = Some(Action::Stop);
-                        }
+                    let windowed = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+                    if ui
+                        .button(if windowed { "Fullscreen" } else { "Window" })
+                        .on_hover_text("F")
+                        .clicked()
+                    {
+                        *action = Some(Action::Fullscreen(windowed));
+                    }
+                    if ui.button("Stop").clicked() {
+                        *action = Some(Action::Stop);
+                    }
 
-                        if snapshot.ad_break {
-                            ui.label(
-                                egui::RichText::new("ad break skipped")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(250, 200, 90)),
-                            );
-                        }
-                    });
+                    if snapshot.ad_break {
+                        ui.label(
+                            egui::RichText::new("ad break skipped")
+                                .small()
+                                .color(theme::WARN),
+                        );
+                    }
                 });
+            });
         });
 }
 
@@ -1180,4 +1294,15 @@ fn step_variant(variants: &[Variant], from: usize, direction: isize) -> Option<u
     }
 
     None
+}
+
+/// Where the settings live, for the line at the bottom of the panel.
+fn config_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "~/Library/Application Support/Rustich/config.conf"
+    } else if cfg!(windows) {
+        "%APPDATA%\\Rustich\\config.conf"
+    } else {
+        "~/.config/rustich/config.conf"
+    }
 }

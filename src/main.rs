@@ -9,6 +9,7 @@ mod awake;
 mod chat;
 mod fonts;
 mod stats;
+mod theme;
 mod update;
 mod config;
 mod mpv;

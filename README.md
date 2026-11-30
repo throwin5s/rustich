@@ -104,9 +104,17 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 - Quality `Auto` starts at 720p and then follows the connection: the proxy
   measures how fast segments actually download and steps the variant up (to
   1080p on a good line) or down (when it cannot keep up).
-- Settings holds the preferred quality, the ad switch, the volume and an optional
-  Twitch OAuth token. Turbo or subscribed accounts get served far fewer ads
-  server-side; the token just makes Twitch treat you as that account.
+- Settings holds the preferred quality, the ad switch, the chat switches, the
+  volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
+  served far fewer ads server-side; the token just makes Twitch treat you as that
+  account.
+- The same settings open over the stream with `,` or the bar's *Settings* button,
+  so nothing has to be stopped to change them. A different quality brings the
+  stream back on the new variant; the ad switch applies on the next playlist
+  reload; volume and chat switches take effect at once.
+
+The window is dark and softly rounded, with Twitch purple on whatever you press
+and the platform's own UI font — no skin, no theme setting to fiddle with.
 
 - The `Stats` tab counts watch time per channel (only while a stream is playing
   and not paused or buffering), longest first, with the total at the top. While
