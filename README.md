@@ -96,7 +96,8 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter.
 - Recent channels are one click away; the last twelve are remembered.
-- Space pauses, `F` toggles fullscreen, `M` mutes, `C` shows or hides the chat.
+- Space pauses, `F` toggles fullscreen, `M` mutes, `C` shows or hides the chat,
+  `S` opens the watch-time panel over the stream.
 - The control bar has a volume slider next to Mute; the value is remembered.
 - `Tab` switches to the next recent channel and `Shift+Tab` to the previous one.
   Switching reuses the same player, so memory stays where it was.
@@ -108,7 +109,9 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
   server-side; the token just makes Twitch treat you as that account.
 
 - The `Stats` tab counts watch time per channel (only while a stream is playing
-  and not paused or buffering), longest first, with the total at the top.
+  and not paused or buffering), longest first, with the total at the top. While
+  watching, `S` or the bar's *Stats* button opens the same table over the video —
+  the stream keeps playing behind it.
 
 Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
@@ -157,8 +160,10 @@ Emotes come from 7TV, BetterTTV and FrankerFaceZ, both the global sets and the
 channel's own, with the channel's winning when a name collides; Twitch's own
 emotes are picked up from each message's `emotes` tag. Pictures are fetched when
 an emote first appears and cached as textures (at most 400, 200 messages kept,
-the last 80 drawn). Animated emotes show their first frame; if a picture has not
-arrived yet the word is shown instead.
+the last 80 drawn). Animated emotes actually animate: every frame is decoded into
+one texture and shown through a moving window, up to 48 frames per emote and 60
+animated emotes at a time. Settings → *Animate chat emotes* turns it off (the
+first frame is used instead). If a picture has not arrived yet the word is shown.
 
 `rustich --chat tarik` prints a few lines and the emote sets from a terminal,
 without opening a window — the quickest way to tell chat apart from a stream

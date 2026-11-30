@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -21,6 +21,10 @@ const VISIBLE_MESSAGES: usize = 80;
 const MAX_TEXTURES: usize = 400;
 const EMOTE_HEIGHT: f32 = 26.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
+/// Emotes that keep their frames; the rest fall back to the first one.
+const MAX_ANIMATED: usize = 60;
+/// Frames kept per emote, which bounds both memory and decode time.
+const MAX_FRAMES: usize = 48;
 
 pub struct Part {
     text: String,
@@ -35,6 +39,39 @@ pub struct Message {
     parts: Vec<Part>,
 }
 
+/// One emote picture. Animated ones keep every frame side by side in a single
+/// texture and are shown through a UV window that moves with the clock.
+struct Emote {
+    texture: egui::TextureHandle,
+    frames: usize,
+    delays: Vec<f32>,
+    total: f32,
+    started: Instant,
+}
+
+impl Emote {
+    fn uv(&self) -> egui::Rect {
+        if self.frames <= 1 || self.total <= 0.0 {
+            return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        }
+
+        let elapsed = self.started.elapsed().as_secs_f32() % self.total;
+        let mut index = 0;
+        let mut boundary = 0.0;
+        for (frame, delay) in self.delays.iter().enumerate() {
+            boundary += *delay;
+            index = frame;
+            if elapsed < boundary {
+                break;
+            }
+        }
+
+        let step = 1.0 / self.frames as f32;
+        let start = index as f32 * step;
+        egui::Rect::from_min_max(egui::pos2(start, 0.0), egui::pos2(start + step, 1.0))
+    }
+}
+
 pub struct Chat {
     pub channel: String,
     pub status: String,
@@ -45,7 +82,8 @@ pub struct Chat {
     images_tx: Sender<Loaded>,
     images_rx: Receiver<Loaded>,
     emote_urls: HashMap<String, String>,
-    textures: HashMap<String, egui::TextureHandle>,
+    emotes: HashMap<String, Emote>,
+    animate: bool,
     requested: HashSet<String>,
     emotes_dirty: bool,
     emote_thread: bool,
@@ -66,10 +104,12 @@ enum Update {
 struct Loaded {
     url: String,
     image: egui::ColorImage,
+    frames: usize,
+    delays: Vec<f32>,
 }
 
 impl Chat {
-    pub fn new(channel: &str) -> Chat {
+    pub fn new(channel: &str, animate: bool) -> Chat {
         let (tx, rx) = mpsc::channel();
         let (images_tx, images_rx) = mpsc::channel();
 
@@ -87,11 +127,23 @@ impl Chat {
             images_tx,
             images_rx,
             emote_urls: HashMap::new(),
-            textures: HashMap::new(),
+            emotes: HashMap::new(),
+            animate,
             requested: HashSet::new(),
             emotes_dirty: false,
             emote_thread: false,
         }
+    }
+
+    /// Turning animation off (or on) drops what is cached so the visible
+    /// emotes are fetched again and redrawn the other way.
+    pub fn set_animate(&mut self, animate: bool) {
+        if self.animate == animate {
+            return;
+        }
+        self.animate = animate;
+        self.emotes.clear();
+        self.requested.clear();
     }
 
     /// Drains what the network threads produced and turns finished downloads
@@ -153,15 +205,33 @@ impl Chat {
 
         while let Ok(loaded) = self.images_rx.try_recv() {
             self.requested.remove(&loaded.url);
-            if self.textures.len() >= MAX_TEXTURES {
+            if self.emotes.len() >= MAX_TEXTURES {
                 continue;
             }
-            let texture = ctx.load_texture(
-                loaded.url.clone(),
-                loaded.image,
-                egui::TextureOptions::LINEAR,
+
+            // Keep the animated set within its own budget by showing the first
+            // frame of anything extra.
+            let animated = self.emotes.values().filter(|emote| emote.frames > 1).count();
+            let mut frames = loaded.frames;
+            let mut delays = loaded.delays;
+            let mut image = loaded.image;
+            if frames > 1 && animated >= MAX_ANIMATED {
+                image = first_frame(&image, frames);
+                frames = 1;
+                delays = vec![0.0];
+            }
+
+            let texture = ctx.load_texture(loaded.url.clone(), image, egui::TextureOptions::LINEAR);
+            self.emotes.insert(
+                loaded.url,
+                Emote {
+                    texture,
+                    frames,
+                    total: delays.iter().sum(),
+                    delays,
+                    started: Instant::now(),
+                },
             );
-            self.textures.insert(loaded.url, texture);
         }
 
         if added > 0 && self.status.starts_with("connecting") {
@@ -203,20 +273,22 @@ impl Chat {
                         );
                         for part in &message.parts {
                             match &part.emote {
-                                Some(url) => match self.textures.get(url) {
-                                    Some(texture) => {
-                                        let size = texture.size_vec2();
+                                Some(url) => match self.emotes.get(url) {
+                                    Some(emote) => {
+                                        let size = emote.texture.size_vec2();
                                         let height = EMOTE_HEIGHT;
+                                        let frame_width = size.x / emote.frames.max(1) as f32;
                                         let width = if size.y > 0.0 {
-                                            height * size.x / size.y
+                                            height * frame_width / size.y
                                         } else {
                                             height
                                         };
                                         ui.add(
                                             egui::Image::new((
-                                                texture.id(),
+                                                emote.texture.id(),
                                                 egui::vec2(width, height),
                                             ))
+                                            .uv(emote.uv())
                                             .fit_to_exact_size(egui::vec2(width, height)),
                                         );
                                     }
@@ -242,7 +314,7 @@ impl Chat {
     }
 
     fn request(&mut self, url: &str) {
-        if self.textures.contains_key(url)
+        if self.emotes.contains_key(url)
             || self.requested.contains(url)
             || self.requested.len() >= MAX_LOADS_IN_FLIGHT
         {
@@ -252,6 +324,7 @@ impl Chat {
 
         let tx = self.images_tx.clone();
         let url = url.to_string();
+        let animate = self.animate;
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(8))
@@ -271,13 +344,15 @@ impl Chat {
             {
                 return;
             }
-            let Ok(image) = image::load_from_memory(&bytes) else {
+            let Some((image, frames, delays)) = decode(&bytes, animate) else {
                 return;
             };
-            let rgba = image.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-            let _ = tx.send(Loaded { url, image });
+            let _ = tx.send(Loaded {
+                url,
+                image,
+                frames,
+                delays,
+            });
         });
     }
 }
@@ -644,6 +719,109 @@ fn collect_ffz(json: &serde_json::Value, urls: &mut HashMap<String, String>) {
     }
 }
 
+/// Decodes an emote picture into one horizontal strip of frames (one frame for a
+/// still emote).
+fn decode(bytes: &[u8], animate: bool) -> Option<(egui::ColorImage, usize, Vec<f32>)> {
+    if animate {
+        if let Some(animated) = decode_animation(bytes) {
+            return Some(animated);
+        }
+    }
+
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    Some((
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+        1,
+        vec![0.0],
+    ))
+}
+
+fn decode_animation(bytes: &[u8]) -> Option<(egui::ColorImage, usize, Vec<f32>)> {
+    use image::AnimationDecoder;
+
+    let format = image::guess_format(bytes).ok()?;
+    let cursor = std::io::Cursor::new(bytes);
+    let frames = match format {
+        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(cursor)
+            .ok()?
+            .into_frames()
+            .collect_frames()
+            .ok()?,
+        image::ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(cursor)
+            .ok()?
+            .into_frames()
+            .collect_frames()
+            .ok()?,
+        _ => return None,
+    };
+    if frames.len() < 2 {
+        return None;
+    }
+
+    let width = frames[0].buffer().width() as usize;
+    let height = frames[0].buffer().height() as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let count = frames.len().min(MAX_FRAMES);
+    let mut pixels = vec![0u8; width * count * height * 4];
+    let mut delays = Vec::with_capacity(count);
+
+    for (index, frame) in frames.into_iter().take(count).enumerate() {
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let seconds = if denominator == 0 {
+            0.1
+        } else {
+            numerator as f32 / denominator as f32 / 1000.0
+        };
+        delays.push(seconds.clamp(0.02, 0.5));
+
+        let buffer = frame.into_buffer();
+        if buffer.width() as usize != width || buffer.height() as usize != height {
+            continue;
+        }
+
+        let raw = buffer.as_raw();
+        for row in 0..height {
+            let source = row * width * 4;
+            let target = (row * width * count + index * width) * 4;
+            pixels[target..target + width * 4].copy_from_slice(&raw[source..source + width * 4]);
+        }
+    }
+
+    if count < 2 {
+        return None;
+    }
+
+    Some((
+        egui::ColorImage::from_rgba_unmultiplied([width * count, height], &pixels),
+        count,
+        delays,
+    ))
+}
+
+/// The first frame of a strip, on its own.
+fn first_frame(image: &egui::ColorImage, frames: usize) -> egui::ColorImage {
+    let width = image.size[0] / frames.max(1);
+    let height = image.size[1];
+    let raw = image.as_raw();
+    let row = image.size[0] * 4;
+    let mut pixels = vec![0u8; width * height * 4];
+
+    for line in 0..height {
+        let source = line * row;
+        let target = line * width * 4;
+        pixels[target..target + width * 4].copy_from_slice(&raw[source..source + width * 4]);
+    }
+
+    egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels)
+}
+
 // ---------------------------------------------------------------- terminal check
 
 /// Backs `--chat <channel>`: joins the channel, prints a few messages and what
@@ -687,13 +865,29 @@ pub fn probe(channel: &str, seconds: u64) {
                 for name in names.iter().take(6) {
                     println!("  {name} -> {}", urls[*name]);
                 }
-                if let Some((name, url)) = urls.iter().next() {
+                let mut animated = None;
+                let mut still = None;
+                for (name, url) in urls.iter().take(25) {
                     match load_emote(url) {
-                        Some((width, height)) => {
-                            println!("decoded {name}: {width}x{height} from {url}")
+                        Some((width, height, frames)) => {
+                            if frames > 1 && animated.is_none() {
+                                animated = Some((name.clone(), width, height, frames));
+                            }
+                            still.get_or_insert((name.clone(), width, height, frames));
                         }
-                        None => println!("{name} did NOT decode: {url}"),
+                        None => {}
                     }
+                    if animated.is_some() {
+                        break;
+                    }
+                }
+                if let Some((name, width, height, frames)) = animated {
+                    println!("animated emote decoded: {name} {width}x{height}, {frames} frames");
+                } else {
+                    println!("no animated emote decoded in the first 25");
+                }
+                if let Some((name, width, height, frames)) = still {
+                    println!("still emote decoded: {name} {width}x{height}, {frames} frame(s)");
                 }
             }
             Ok(Update::Status(status)) => println!("{status}"),
@@ -704,7 +898,7 @@ pub fn probe(channel: &str, seconds: u64) {
     println!("chat lines seen: {seen}, emote names known: {emotes}");
 }
 
-fn load_emote(url: &str) -> Option<(u32, u32)> {
+fn load_emote(url: &str) -> Option<(u32, u32, usize)> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
         .user_agent(crate::twitch::UA)
@@ -720,6 +914,6 @@ fn load_emote(url: &str) -> Option<(u32, u32)> {
         .read_to_end(&mut bytes)
         .ok()?;
 
-    let image = image::load_from_memory(&bytes).ok()?;
-    Some((image.width(), image.height()))
+    let (image, frames, _) = decode(&bytes, true)?;
+    Some((image.size[0] as u32 / frames as u32, image.size[1] as u32, frames))
 }

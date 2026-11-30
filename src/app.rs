@@ -44,6 +44,7 @@ enum Action {
     Next(bool),
     ToggleChat,
     Volume(f32),
+    ToggleStats,
     CheckUpdates,
     DownloadUpdate,
     OpenRelease,
@@ -85,6 +86,7 @@ pub struct App {
     margin: f32,
     last_painted: u64,
     view: View,
+    stats_open: bool,
     stats: Stats,
     awake: KeepAwake,
     watch_at: Instant,
@@ -109,6 +111,7 @@ impl App {
 
         let mut app = App {
             view: View::Watch,
+            stats_open: false,
             stats: Stats::load(),
             awake: KeepAwake::new(),
             watch_at: Instant::now(),
@@ -276,7 +279,7 @@ impl App {
             .map(|chat| chat.channel != channel)
             .unwrap_or(true)
         {
-            self.chat = Some(Chat::new(&channel));
+            self.chat = Some(Chat::new(&channel, self.config.animate_emotes));
         }
 
         self.stage = Stage::Playing;
@@ -501,6 +504,7 @@ impl App {
         }
 
         if let Some(chat) = self.chat.as_mut() {
+            chat.set_animate(self.config.animate_emotes);
             chat.poll(ctx);
         }
 
@@ -607,11 +611,68 @@ impl App {
                 }
             }
             Action::ResetStats => self.stats.clear(),
+            Action::ToggleStats => self.stats_open = !self.stats_open,
             Action::ForgetEverything => {
                 self.config.recents.clear();
                 self.dirty = true;
             }
         }
+    }
+
+    /// The watch-time table, shared by the Stats tab and the overlay that can be
+    /// opened without stopping the stream.
+    fn stats_panel(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        let rows = self.stats.rows();
+
+        ui.label(
+            egui::RichText::new(format!(
+                "{} in total",
+                stats::format_duration(self.stats.total_millis())
+            ))
+            .color(egui::Color32::from_gray(155)),
+        );
+        ui.add_space(10.0);
+
+        if rows.is_empty() {
+            ui.label(
+                egui::RichText::new("Nothing watched yet.").color(egui::Color32::from_gray(140)),
+            );
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("rustich-stats")
+                    .num_columns(3)
+                    .spacing([20.0, 6.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (channel, millis) in &rows {
+                            ui.label(egui::RichText::new(channel).strong());
+                            ui.label(stats::format_duration(*millis));
+                            if ui.small_button("watch").clicked() {
+                                *action = Some(Action::Watch(channel.clone()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        ui.add_space(10.0);
+        if ui
+            .small_button("reset all")
+            .on_hover_text("clear the watch time for every channel")
+            .clicked()
+        {
+            *action = Some(Action::ResetStats);
+        }
+        ui.label(
+            egui::RichText::new("Time counts while a stream plays and is not paused or buffering.")
+                .small()
+                .color(egui::Color32::from_gray(110)),
+        );
     }
 
     fn ui_home(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
@@ -638,56 +699,9 @@ impl App {
                     ui.add_space(14.0);
 
                     if self.view == View::Stats {
-                        let rows = self.stats.rows();
                         ui.heading(egui::RichText::new("Watch time").size(26.0));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} in total",
-                                stats::format_duration(self.stats.total_millis())
-                            ))
-                            .color(egui::Color32::from_gray(155)),
-                        );
-                        ui.add_space(14.0);
-
-                        if rows.is_empty() {
-                            ui.label(
-                                egui::RichText::new("Nothing watched yet.")
-                                    .color(egui::Color32::from_gray(140)),
-                            );
-                        } else {
-                            egui::Grid::new("rustich-stats")
-                                .num_columns(3)
-                                .spacing([20.0, 6.0])
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    for (channel, millis) in &rows {
-                                        ui.label(egui::RichText::new(channel).strong());
-                                        ui.label(stats::format_duration(*millis));
-                                        if ui.small_button("watch").clicked() {
-                                            *action = Some(Action::Watch(channel.clone()));
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-
-                            ui.add_space(12.0);
-                            if ui
-                                .small_button("reset all")
-                                .on_hover_text("clear the watch time for every channel")
-                                .clicked()
-                            {
-                                *action = Some(Action::ResetStats);
-                            }
-                        }
-
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Time counts while a stream plays and is not paused or buffering.",
-                            )
-                            .small()
-                            .color(egui::Color32::from_gray(110)),
-                        );
+                        ui.add_space(10.0);
+                        self.stats_panel(ui, action);
                         return;
                     }
 
@@ -777,6 +791,13 @@ impl App {
 
                             if ui
                                 .checkbox(&mut self.config.block_ads, "Skip ad breaks")
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+
+                            if ui
+                                .checkbox(&mut self.config.animate_emotes, "Animate chat emotes")
                                 .changed()
                             {
                                 self.dirty = true;
@@ -907,12 +928,33 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::C)) {
             *action = Some(Action::ToggleChat);
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            *action = Some(Action::ToggleStats);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
             let back = ctx.input(|i| i.modifiers.shift);
             *action = Some(Action::Next(!back));
         }
 
         ui_badge(&ctx, &playing, &snapshot);
+
+        // Stats on top of the stream, so looking at them does not stop it.
+        if self.stats_open {
+            let mut open = true;
+            egui::Window::new("Watch time")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(330.0)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(360.0);
+                    self.stats_panel(ui, action);
+                });
+            if !open {
+                self.stats_open = false;
+            }
+        }
 
         if self.chat_open {
             if let Some(chat) = self.chat.as_mut() {
@@ -1081,6 +1123,10 @@ fn ui_bar(
 
                         if ui.button("Chat").clicked() {
                             *action = Some(Action::ToggleChat);
+                        }
+
+                        if ui.button("Stats").clicked() {
+                            *action = Some(Action::ToggleStats);
                         }
 
                         let fullscreen = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
