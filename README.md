@@ -97,7 +97,11 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter.
 - Recent channels are one click away; the last twelve are remembered.
 - Space pauses, `F` toggles fullscreen, `M` mutes, `C` shows or hides the chat,
-  `S` opens the watch-time panel over the stream.
+  `S` opens the watch-time panel over the stream, `P` shrinks it into a corner.
+- *PiP* (or `P`) puts the video in a 420×236 window without a title bar that
+  stays on top of everything, in the bottom right: the chat, the badge and the
+  panels step aside, and the controls appear when the pointer is over it.
+  *Expand* or `P` puts the window back the size and place it came from.
 - The control bar has a volume slider next to Mute; the value is remembered.
 - `Tab` switches to the next recent channel and `Shift+Tab` to the previous one.
   Switching reuses the same player, so memory stays where it was.

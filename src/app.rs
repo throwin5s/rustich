@@ -44,6 +44,7 @@ enum Action {
     SwitchVariant(usize),
     Next(bool),
     ToggleChat,
+    TogglePip,
     Volume(f32),
     Quality(Quality),
     BlockAds(bool),
@@ -55,6 +56,20 @@ enum Action {
     ResetStats,
     ForgetEverything,
 }
+
+/// Which panels and modes are on, for the control bar.
+#[derive(Clone, Copy, Default)]
+struct Panels {
+    chat: bool,
+    stats: bool,
+    settings: bool,
+    pip: bool,
+}
+
+/// The size of the picture-in-picture window, 16:9.
+const PIP_SIZE: egui::Vec2 = egui::vec2(420.0, 236.0);
+/// How far from the corner of the screen it sits.
+const PIP_MARGIN: f32 = 24.0;
 
 struct Playing {
     channel: String,
@@ -79,6 +94,8 @@ pub struct App {
     error: Option<String>,
     notice: Option<String>,
     fullscreen: bool,
+    pip: bool,
+    window_before_pip: Option<(egui::Vec2, Option<egui::Pos2>)>,
     dirty: bool,
     last_save: Instant,
     autoplay: Option<String>,
@@ -138,6 +155,8 @@ impl App {
             error: None,
             notice: None,
             fullscreen: false,
+            pip: false,
+            window_before_pip: None,
             dirty: false,
             last_save: Instant::now(),
             autoplay,
@@ -154,6 +173,7 @@ impl App {
         if app.config.auto_update {
             app.check_updates();
         }
+
         app
     }
 
@@ -581,8 +601,11 @@ impl App {
                         .find(|(channel, _)| channel == &playing.channel)
                         .map(|(_, millis)| millis)
                         .unwrap_or(0);
+                    let window = ctx
+                        .input(|i| i.viewport().inner_rect)
+                        .map(|rect| (rect.width().round() as i32, rect.height().round() as i32));
                     eprintln!(
-                        "[rustich] watch={}ms frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} margin={:?} render_error={:?}",
+                        "[rustich] window={window:?} watch={}ms frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} margin={:?} render_error={:?}",
                         watched,
                         player.rendered_frames(),
                         player.number("width").map(|v| v as u32),
@@ -634,6 +657,41 @@ impl App {
             Action::Next(forward) => {
                 if let Some(channel) = self.next_channel(forward) {
                     self.watch(channel);
+                }
+            }
+            Action::TogglePip => {
+                self.pip = !self.pip;
+                if self.pip {
+                    // Fullscreen and a small window do not mix.
+                    if self.fullscreen {
+                        self.fullscreen = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+
+                    let info = ctx.input(|i| i.viewport().clone());
+                    let size = info
+                        .inner_rect
+                        .map(|rect| rect.size())
+                        .unwrap_or(egui::vec2(1040.0, 660.0));
+                    self.window_before_pip = Some((size, info.outer_rect.map(|rect| rect.min)));
+
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::AlwaysOnTop,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PIP_SIZE));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pip_corner(&info)));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::Normal,
+                    ));
+                    if let Some((size, position)) = self.window_before_pip.take() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                        if let Some(position) = position {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                        }
+                    }
                 }
             }
             Action::ToggleChat => {
@@ -1065,6 +1123,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::S)) {
             *action = Some(Action::ToggleStats);
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            *action = Some(Action::TogglePip);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
             *action = Some(Action::ToggleSettings);
         }
@@ -1073,7 +1134,14 @@ impl App {
             *action = Some(Action::Next(!back));
         }
 
-        ui_badge(&ctx, &playing, &snapshot);
+        // A picture-in-picture window is just the video: the overlays come
+        // back when the pointer is over it.
+        let pointer_inside = ctx.input(|i| i.pointer.hover_pos()).is_some();
+        let overlay = !self.pip || pointer_inside;
+
+        if overlay {
+            ui_badge(&ctx, &playing, &snapshot);
+        }
 
         if self.stats_open {
             let mut open = true;
@@ -1110,7 +1178,7 @@ impl App {
             }
         }
 
-        if self.chat_open {
+        if self.chat_open && !self.pip {
             if let Some(chat) = self.chat.as_mut() {
                 let width = 320.0;
                 let height = (ctx.content_rect().height() - 150.0).max(120.0);
@@ -1127,7 +1195,7 @@ impl App {
         }
 
         // Ask mpv to letterbox the video beside the chat rather than under it.
-        let ratio = if self.chat_open {
+        let ratio = if self.chat_open && !self.pip {
             (350.0 / ctx.content_rect().width().max(1.0)).min(0.5)
         } else {
             0.0
@@ -1144,14 +1212,24 @@ impl App {
             .map(|pos| pos.y > ctx.content_rect().bottom() - 150.0)
             .unwrap_or(false);
 
-        if !fullscreen || pointer_at_bottom {
-            let toggles = (self.chat_open, self.stats_open, self.settings_open);
+        let show_bar = if self.pip {
+            pointer_inside
+        } else {
+            !fullscreen || pointer_at_bottom
+        };
+        if show_bar {
+            let panels = Panels {
+                chat: self.chat_open,
+                stats: self.stats_open,
+                settings: self.settings_open,
+                pip: self.pip,
+            };
             ui_bar(
                 &ctx,
                 &mut playing,
                 &snapshot,
                 &mut self.config.volume,
-                toggles,
+                panels,
                 action,
             );
         }
@@ -1230,10 +1308,15 @@ fn ui_bar(
     playing: &mut Playing,
     snapshot: &Snapshot,
     volume: &mut f32,
-    toggles: (bool, bool, bool),
+    panels: Panels,
     action: &mut Option<Action>,
 ) {
-    let (chat_open, stats_open, settings_open) = toggles;
+    let Panels {
+        chat,
+        stats,
+        settings,
+        pip,
+    } = panels;
 
     egui::Area::new(egui::Id::unique("rustich-bar"))
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
@@ -1291,22 +1374,43 @@ fn ui_bar(
 
                     ui.separator();
 
+                    if pip {
+                        if ui
+                            .button("Expand")
+                            .on_hover_text("P leaves picture-in-picture")
+                            .clicked()
+                        {
+                            *action = Some(Action::TogglePip);
+                        }
+                        if ui.button("Stop").clicked() {
+                            *action = Some(Action::Stop);
+                        }
+                        if snapshot.ad_break {
+                            ui.label(
+                                egui::RichText::new("ads skipped")
+                                    .small()
+                                    .color(theme::WARN),
+                            );
+                        }
+                        return;
+                    }
+
                     if ui
-                        .selectable_label(chat_open, "Chat")
+                        .selectable_label(chat, "Chat")
                         .on_hover_text("C")
                         .clicked()
                     {
                         *action = Some(Action::ToggleChat);
                     }
                     if ui
-                        .selectable_label(stats_open, "Stats")
+                        .selectable_label(stats, "Stats")
                         .on_hover_text("S")
                         .clicked()
                     {
                         *action = Some(Action::ToggleStats);
                     }
                     if ui
-                        .selectable_label(settings_open, "Settings")
+                        .selectable_label(settings, "Settings")
                         .on_hover_text(",")
                         .clicked()
                     {
@@ -1314,6 +1418,14 @@ fn ui_bar(
                     }
 
                     ui.separator();
+
+                    if ui
+                        .button("PiP")
+                        .on_hover_text("P puts the video in a small window on top")
+                        .clicked()
+                    {
+                        *action = Some(Action::TogglePip);
+                    }
 
                     let windowed = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
                     if ui
@@ -1428,4 +1540,13 @@ fn config_hint() -> &'static str {
     } else {
         "~/.config/rustich/config.conf"
     }
+}
+
+/// Bottom right of the screen, with a margin, in screen coordinates.
+fn pip_corner(info: &egui::ViewportInfo) -> egui::Pos2 {
+    let monitor = info.monitor_size.unwrap_or(egui::vec2(1512.0, 982.0));
+    egui::pos2(
+        (monitor.x - PIP_SIZE.x - PIP_MARGIN).max(0.0),
+        (monitor.y - PIP_SIZE.y - PIP_MARGIN).max(0.0),
+    )
 }
