@@ -140,6 +140,9 @@ jobs:
           - Twitch's ad segments are stripped from the HLS playlist by a local proxy
           - Twitch chat with 7TV, BetterTTV and FrankerFaceZ emotes, read-only
           - Auto quality follows the connection, Tab walks through recent channels
+          - Watch time per channel in a Stats tab, volume slider in the player
+          - Built-in updater (this download is the last one you do by hand)
+          - The display stays awake while a stream plays
           - no console window behind the player
           - memory is about 220 MB with chat open while playing 1080p60 (on macOS)
 

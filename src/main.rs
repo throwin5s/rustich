@@ -5,8 +5,11 @@
 
 mod ads;
 mod app;
+mod awake;
 mod chat;
 mod fonts;
+mod stats;
+mod update;
 mod config;
 mod mpv;
 mod proxy;
@@ -19,6 +22,7 @@ fn main() -> eframe::Result<()> {
     let mut autoplay = None;
     let mut probe = None;
     let mut chat = None;
+    let mut check = false;
     let mut help = false;
 
     let mut args = std::env::args().skip(1);
@@ -26,6 +30,7 @@ fn main() -> eframe::Result<()> {
         match arg.as_str() {
             "--probe" => probe = args.next(),
             "--chat" => chat = args.next(),
+            "--check" => check = true,
             "--help" | "-h" => help = true,
             other if !other.starts_with('-') => autoplay = Some(other.to_string()),
             _ => {}
@@ -35,6 +40,7 @@ fn main() -> eframe::Result<()> {
     if help
         || probe.is_some()
         || chat.is_some()
+        || check
         || std::env::var_os("RUSTICH_DEBUG").is_some()
     {
         attach_console();
@@ -52,6 +58,29 @@ fn main() -> eframe::Result<()> {
 
     if let Some(channel) = chat {
         chat::probe(&channel, 12);
+        return Ok(());
+    }
+
+    if check {
+        println!("rustich {} — checking GitHub releases", update::current());
+        match update::check() {
+            Ok(release) => {
+                println!("latest release: {}  {}", release.version, release.page);
+                println!(
+                    "{}",
+                    if update::newer(&release.version, update::current()) {
+                        "a newer build is available"
+                    } else {
+                        "this build is up to date"
+                    }
+                );
+                match &release.asset {
+                    Some(url) => println!("asset for this platform: {url}"),
+                    None => println!("no release asset for this platform (build from source)"),
+                }
+            }
+            Err(err) => println!("could not check: {err}"),
+        }
         return Ok(());
     }
 
@@ -92,6 +121,7 @@ fn print_help() {
     println!("usage: rustich [channel]          open the player, optionally already watching a channel");
     println!("       rustich --probe <channel>  resolve a channel and show what would be played");
     println!("       rustich --chat <channel>   print a few chat lines and the emotes found");
+    println!("       rustich --check            ask GitHub for the latest release");
 }
 
 /// Prints what the app would play for a channel: the variants, the playlist the

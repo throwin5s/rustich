@@ -4,17 +4,28 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use std::path::PathBuf;
+
+use crate::awake::KeepAwake;
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::mpv::Player;
 use crate::proxy::{Proxy, Snapshot};
+use crate::stats::{self, Stats};
 use crate::twitch::{self, Quality, Variant};
+use crate::update::{self, Release};
 use crate::util::normalize_channel;
 
 const HEADERS: [(&str, &str); 2] = [
     ("Referer", "https://player.twitch.tv/"),
     ("Origin", "https://player.twitch.tv"),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Watch,
+    Stats,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -32,6 +43,11 @@ enum Action {
     SwitchVariant(usize),
     Next(bool),
     ToggleChat,
+    Volume(f32),
+    CheckUpdates,
+    DownloadUpdate,
+    OpenRelease,
+    ResetStats,
     ForgetEverything,
 }
 
@@ -68,6 +84,14 @@ pub struct App {
     auto_at: Instant,
     margin: f32,
     last_painted: u64,
+    view: View,
+    stats: Stats,
+    awake: KeepAwake,
+    watch_at: Instant,
+    update_rx: Option<Receiver<Result<Release, String>>>,
+    download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    release: Option<Release>,
+    update_status: String,
 }
 
 impl App {
@@ -83,7 +107,15 @@ impl App {
         let config = Config::load();
         let channel_input = config.channel.clone();
 
-        App {
+        let mut app = App {
+            view: View::Watch,
+            stats: Stats::load(),
+            awake: KeepAwake::new(),
+            watch_at: Instant::now(),
+            update_rx: None,
+            download_rx: None,
+            release: None,
+            update_status: format!("Rustich {}", update::current()),
             config,
             channel_input,
             stage: Stage::Idle,
@@ -105,7 +137,49 @@ impl App {
             auto_at: Instant::now(),
             margin: -1.0,
             last_painted: 0,
+        };
+
+        if app.config.auto_update {
+            app.check_updates();
         }
+        app
+    }
+
+    fn check_updates(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_status = "checking for a newer version…".to_string();
+
+        let (sender, receiver) = mpsc::channel();
+        self.update_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(update::check());
+        });
+    }
+
+    fn download_update(&mut self) {
+        if self.download_rx.is_some() {
+            return;
+        }
+        let Some(url) = self
+            .release
+            .as_ref()
+            .and_then(|release| release.asset.clone())
+        else {
+            return;
+        };
+        let Some(dir) = crate::config::directory().map(|dir| dir.join("update")) else {
+            return;
+        };
+
+        self.update_status = "downloading the new build…".to_string();
+
+        let (sender, receiver) = mpsc::channel();
+        self.download_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(update::download(&url, &dir));
+        });
     }
 
     fn watch(&mut self, input: String) {
@@ -208,6 +282,7 @@ impl App {
         self.stage = Stage::Playing;
         self.error = None;
         self.auto_at = Instant::now();
+        self.watch_at = Instant::now();
         self.margin = -1.0;
 
         self.config.remember(&channel);
@@ -222,6 +297,8 @@ impl App {
         self.proxy = None;
         self.playing = None;
         self.chat = None;
+        self.awake.set(false);
+        self.stats.save();
         self.stage = Stage::Idle;
     }
 
@@ -323,6 +400,54 @@ impl App {
             }
         }
 
+        if let Some(receiver) = self.update_rx.take() {
+            match receiver.try_recv() {
+                Ok(Ok(release)) => {
+                    self.update_status = if update::newer(&release.version, update::current()) {
+                        format!(
+                            "{} is out; this build is {}",
+                            release.version,
+                            update::current()
+                        )
+                    } else {
+                        format!("up to date ({})", update::current())
+                    };
+                    self.release = Some(release);
+                }
+                Ok(Err(err)) => self.update_status = format!("update check failed: {err}"),
+                Err(TryRecvError::Empty) => {
+                    self.update_rx = Some(receiver);
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_status = "update check failed".to_string();
+                }
+            }
+        }
+
+        if let Some(receiver) = self.download_rx.take() {
+            match receiver.try_recv() {
+                Ok(Ok(path)) => match update::install(&path) {
+                    Ok(()) => {
+                        // The unpacking script waits for this process to go.
+                        self.stats.save();
+                        std::process::exit(0);
+                    }
+                    Err(err) => self.update_status = err,
+                },
+                Ok(Err(err)) => self.update_status = err,
+                Err(TryRecvError::Empty) => {
+                    self.download_rx = Some(receiver);
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_status = "download failed".to_string();
+                }
+            }
+        }
+
+        self.stats.save_if_due();
+
         if self.dirty && self.last_save.elapsed() > Duration::from_millis(700) {
             self.config.save();
             self.dirty = false;
@@ -390,6 +515,18 @@ impl App {
             }
         }
 
+        // Watch time only counts while something is actually playing.
+        let now = Instant::now();
+        let watched = now.duration_since(self.watch_at).as_millis() as u64;
+        self.watch_at = now;
+
+        if let Some(playing) = self.playing.as_ref() {
+            if !playing.paused && !playing.buffering {
+                self.stats.add(&playing.channel, watched);
+            }
+        }
+        self.awake.set(true);
+
         self.adapt_quality();
 
         if self.debug {
@@ -455,6 +592,21 @@ impl App {
                 self.chat_open = !self.chat_open;
                 self.dirty = true;
             }
+            Action::Volume(volume) => {
+                self.config.volume = volume;
+                if let Some(player) = &self.player {
+                    player.set_volume(volume as f64);
+                }
+                self.dirty = true;
+            }
+            Action::CheckUpdates => self.check_updates(),
+            Action::DownloadUpdate => self.download_update(),
+            Action::OpenRelease => {
+                if let Some(release) = &self.release {
+                    update::open(&release.page);
+                }
+            }
+            Action::ResetStats => self.stats.clear(),
             Action::ForgetEverything => {
                 self.config.recents.clear();
                 self.dirty = true;
@@ -469,6 +621,76 @@ impl App {
                 ui.add_space(28.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(640.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.view == View::Watch, "Watch")
+                            .clicked()
+                        {
+                            self.view = View::Watch;
+                        }
+                        if ui
+                            .selectable_label(self.view == View::Stats, "Stats")
+                            .clicked()
+                        {
+                            self.view = View::Stats;
+                        }
+                    });
+                    ui.add_space(14.0);
+
+                    if self.view == View::Stats {
+                        let rows = self.stats.rows();
+                        ui.heading(egui::RichText::new("Watch time").size(26.0));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} in total",
+                                stats::format_duration(self.stats.total_millis())
+                            ))
+                            .color(egui::Color32::from_gray(155)),
+                        );
+                        ui.add_space(14.0);
+
+                        if rows.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Nothing watched yet.")
+                                    .color(egui::Color32::from_gray(140)),
+                            );
+                        } else {
+                            egui::Grid::new("rustich-stats")
+                                .num_columns(3)
+                                .spacing([20.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (channel, millis) in &rows {
+                                        ui.label(egui::RichText::new(channel).strong());
+                                        ui.label(stats::format_duration(*millis));
+                                        if ui.small_button("watch").clicked() {
+                                            *action = Some(Action::Watch(channel.clone()));
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+
+                            ui.add_space(12.0);
+                            if ui
+                                .small_button("reset all")
+                                .on_hover_text("clear the watch time for every channel")
+                                .clicked()
+                            {
+                                *action = Some(Action::ResetStats);
+                            }
+                        }
+
+                        ui.add_space(16.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Time counts while a stream plays and is not paused or buffering.",
+                            )
+                            .small()
+                            .color(egui::Color32::from_gray(110)),
+                        );
+                        return;
+                    }
+
                     ui.heading(egui::RichText::new("rustich").size(34.0));
                     ui.label(
                         egui::RichText::new("Twitch in a native player. No browser, no ads.")
@@ -599,6 +821,39 @@ impl App {
                                 .small()
                                 .color(egui::Color32::from_gray(110)),
                             );
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("Updates").color(egui::Color32::from_gray(150)));
+                            ui.label(
+                                egui::RichText::new(&self.update_status)
+                                    .small()
+                                    .color(egui::Color32::from_gray(160)),
+                            );
+                            if ui
+                                .checkbox(&mut self.config.auto_update, "Check on launch")
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("check now").clicked() {
+                                    *action = Some(Action::CheckUpdates);
+                                }
+                                if ui.small_button("release page").clicked() {
+                                    *action = Some(Action::OpenRelease);
+                                }
+                                if self
+                                    .release
+                                    .as_ref()
+                                    .map(|release| release.asset.is_some()
+                                        && update::newer(&release.version, update::current()))
+                                    .unwrap_or(false)
+                                    && ui.button("Download and install").clicked()
+                                {
+                                    *action = Some(Action::DownloadUpdate);
+                                }
+                            });
                         });
 
                     ui.add_space(18.0);
@@ -697,7 +952,7 @@ impl App {
             .unwrap_or(false);
 
         if !fullscreen || pointer_at_bottom {
-            ui_bar(&ctx, &mut playing, &snapshot, action);
+            ui_bar(&ctx, &mut playing, &snapshot, &mut self.config.volume, action);
         }
 
         self.playing = Some(playing);
@@ -763,6 +1018,7 @@ fn ui_bar(
     ctx: &egui::Context,
     playing: &mut Playing,
     snapshot: &Snapshot,
+    volume: &mut f32,
     action: &mut Option<Action>,
 ) {
     egui::Area::new(egui::Id::unique("rustich-bar"))
@@ -785,6 +1041,23 @@ fn ui_bar(
                         if ui.button("Mute").clicked() {
                             *action = Some(Action::ToggleMute);
                         }
+
+                        ui.spacing_mut().slider_width = 84.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(volume, 0.0..=100.0)
+                                    .show_value(false)
+                                    .text(""),
+                            )
+                            .changed()
+                        {
+                            *action = Some(Action::Volume(*volume));
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{volume:.0}"))
+                                .small()
+                                .color(egui::Color32::from_gray(170)),
+                        );
 
                         let current = playing
                             .variants

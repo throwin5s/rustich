@@ -97,6 +97,7 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter.
 - Recent channels are one click away; the last twelve are remembered.
 - Space pauses, `F` toggles fullscreen, `M` mutes, `C` shows or hides the chat.
+- The control bar has a volume slider next to Mute; the value is remembered.
 - `Tab` switches to the next recent channel and `Shift+Tab` to the previous one.
   Switching reuses the same player, so memory stays where it was.
 - Quality `Auto` starts at 720p and then follows the connection: the proxy
@@ -106,9 +107,25 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
   Twitch OAuth token. Turbo or subscribed accounts get served far fewer ads
   server-side; the token just makes Twitch treat you as that account.
 
+- The `Stats` tab counts watch time per channel (only while a stream is playing
+  and not paused or buffering), longest first, with the total at the top.
+
 Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
 on Linux.
+
+## Updates
+
+Rustich asks this repository's releases for a newer build on launch — Settings
+has a switch for that and a *check now* button, and `rustich --check` prints the
+same thing from a terminal. The repository is public, so the check needs no
+token and no sign-in.
+
+On Windows the update installs itself: it downloads `rustich-windows-x64.zip`,
+then hands it to a small script that unpacks it once the app has exited and
+starts the new build — a running `rustich.exe` cannot be replaced from inside
+itself. On macOS and Linux the releases carry no binary, so the check only tells
+you; *release page* opens the download and you rebuild from source.
 
 ## Fonts
 
@@ -181,5 +198,10 @@ itself (see the token setting above); this filter is for everyone else.
   buffering, whether frames are actually being drawn) to stderr once a second.
 - A window in the background asks for one frame every 250 ms instead of as fast
   as it can paint, so a minimised or hidden player does not spin the CPU.
+- The display no longer sleeps mid-stream. libmpv draws through the render API,
+  so it never creates a player window and never runs mpv's own keep-awake logic;
+  the app now holds one itself while something plays — `SetThreadExecutionState`
+  on Windows, `caffeinate -d -i -w <pid>` on macOS, tied to the process so it
+  cannot outlive the player.
 - Only live channels are supported — no VODs, no clips, no followed list. It is
   a player, not a client.
