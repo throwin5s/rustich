@@ -100,8 +100,11 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
   `S` opens the watch-time panel over the stream, `P` shrinks it into a corner.
 - *PiP* (or `P`) puts the video in a 420×236 window without a title bar that
   stays on top of everything, in the bottom right: the chat, the badge and the
-  panels step aside, and the controls appear when the pointer is over it.
-  *Expand* or `P` puts the window back the size and place it came from.
+  panels step aside, and the controls appear when the pointer is over it. Since
+  there is no title bar to grab, drag the `:::` grip at the left of those controls
+  to move it. *Expand* or `P` puts the window back the size and place it came
+  from, and the window keeps a smaller minimum while it is in picture-in-picture
+  so the shrink is not clamped, leaves room for a taskbar at the bottom.
 - The control bar has a volume slider next to Mute; the value is remembered.
 - `Tab` switches to the next recent channel and `Shift+Tab` to the previous one.
   Switching reuses the same player, so memory stays where it was.

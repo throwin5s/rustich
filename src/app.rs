@@ -68,8 +68,15 @@ struct Panels {
 
 /// The size of the picture-in-picture window, 16:9.
 const PIP_SIZE: egui::Vec2 = egui::vec2(420.0, 236.0);
-/// How far from the corner of the screen it sits.
+/// How far from the right edge it sits.
 const PIP_MARGIN: f32 = 24.0;
+/// How far from the bottom, which clears a taskbar or a dock.
+const PIP_BOTTOM: f32 = 72.0;
+/// The smallest the window goes while it is in picture-in-picture; without
+/// lowering this, Windows clamps the window back to the normal minimum size.
+const PIP_MIN: egui::Vec2 = egui::vec2(240.0, 140.0);
+/// The smallest size of a normal window, restored when leaving.
+const WINDOW_MIN: egui::Vec2 = egui::vec2(560.0, 420.0);
 
 struct Playing {
     channel: String,
@@ -679,6 +686,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,
                     ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(PIP_MIN));
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PIP_SIZE));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pip_corner(&info)));
                 } else {
@@ -687,6 +695,7 @@ impl App {
                         egui::WindowLevel::Normal,
                     ));
                     if let Some((size, position)) = self.window_before_pip.take() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(WINDOW_MIN));
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                         if let Some(position) = position {
                             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
@@ -1375,6 +1384,23 @@ fn ui_bar(
                     ui.separator();
 
                     if pip {
+                        // Without a title bar there is nothing to grab, so the
+                        // bar carries a grip that moves the window.
+                        let grip = ui
+                            .add_sized(
+                                egui::vec2(18.0, 18.0),
+                                egui::Label::new(
+                                    egui::RichText::new(":::")
+                                        .small()
+                                        .color(theme::FAINT),
+                                )
+                                .sense(egui::Sense::drag()),
+                            )
+                            .on_hover_text("drag to move");
+                        if grip.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+
                         if ui
                             .button("Expand")
                             .on_hover_text("P leaves picture-in-picture")
@@ -1547,6 +1573,6 @@ fn pip_corner(info: &egui::ViewportInfo) -> egui::Pos2 {
     let monitor = info.monitor_size.unwrap_or(egui::vec2(1512.0, 982.0));
     egui::pos2(
         (monitor.x - PIP_SIZE.x - PIP_MARGIN).max(0.0),
-        (monitor.y - PIP_SIZE.y - PIP_MARGIN).max(0.0),
+        (monitor.y - PIP_SIZE.y - PIP_BOTTOM).max(0.0),
     )
 }
