@@ -21,10 +21,17 @@ const VISIBLE_MESSAGES: usize = 80;
 const MAX_TEXTURES: usize = 400;
 const EMOTE_HEIGHT: f32 = 26.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
-/// How long a new line takes to fade and slide into place, in seconds.
-const ENTRANCE: f32 = 0.18;
-/// Pixels a new line slides in from, so the movement is noticeable but small.
-const ENTRANCE_SLIDE: f32 = 10.0;
+/// How long a new line takes to be pushed into place, in seconds.
+const ENTRANCE: f32 = 0.20;
+/// How far below its slot a new line is drawn before it settles, in pixels:
+/// roughly one row, so it reads as pushed up from the bottom.
+const ENTRANCE_RISE: f32 = 15.0;
+/// A couple of pixels from the right, so the push has a direction.
+const ENTRANCE_SLIDE: f32 = 4.0;
+/// Messages that arrive together (joining chat, switching channel) cascade in
+/// instead of all starting at once.
+const ENTRANCE_STAGGER_MS: u64 = 18;
+const ENTRANCE_STAGGER_MAX: u32 = 12;
 /// Emotes that keep their frames; the rest fall back to the first one.
 const MAX_ANIMATED: usize = 60;
 /// Frames kept per emote, which bounds both memory and decode time.
@@ -166,6 +173,7 @@ impl Chat {
     /// into textures. Cheap to call every frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let mut added = 0;
+        let mut queued = 0u32;
 
         while let Ok(update) = self.rx.try_recv() {
             match update {
@@ -179,7 +187,11 @@ impl Chat {
                         .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
                         .unwrap_or_else(|| author_color(&author));
                     let parts = build_parts(&text, &self.emote_urls, &emotes);
-                    let arrived = Instant::now();
+                    // A burst of messages (joining chat, changing channel)
+                    // cascades in rather than starting together.
+                    let stagger = ENTRANCE_STAGGER_MS * queued.min(ENTRANCE_STAGGER_MAX) as u64;
+                    queued += 1;
+                    let arrived = Instant::now() + Duration::from_millis(stagger);
                     self.messages.push_back(Message {
                         author,
                         color,
@@ -275,72 +287,59 @@ impl Chat {
         ui.separator();
 
         let mut needed: Vec<String> = Vec::new();
+        let animate = self.animate_messages;
 
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
-                for message in self.messages.iter().skip(start) {
-                    // A new line fades in and slides its last few pixels into
-                    // place; older lines are drawn as they are.
-                    let progress = if self.animate_messages {
-                        message.entrance()
-                    } else {
-                        1.0
-                    };
-                    let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
-                    if progress < 1.0 {
+        {
+            let emotes = &self.emotes;
+
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
+
+                    for message in self.messages.iter().skip(start) {
+                        let progress = if animate { message.entrance() } else { 1.0 };
+
+                        if progress >= 1.0 {
+                            ui.horizontal_wrapped(|ui| {
+                                row(ui, emotes, &mut needed, message);
+                            });
+                            continue;
+                        }
+
+                        // Pushed up into place: the line is drawn below its
+                        // slot while fading, and the slot is reserved straight
+                        // away, so the lines above it move once instead of
+                        // jittering with every frame of the animation.
                         ui.ctx().request_repaint();
-                    }
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        if progress < 1.0 {
-                            ui.multiply_opacity(eased);
-                            ui.add_space((1.0 - eased) * ENTRANCE_SLIDE);
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{}:", message.author))
-                                .color(message.color)
-                                .strong(),
+                        let eased = ease_out(progress);
+                        let width = ui.available_width();
+                        let top_left = ui.cursor().min;
+                        let offset = egui::vec2(
+                            (1.0 - eased) * ENTRANCE_SLIDE,
+                            (1.0 - eased) * ENTRANCE_RISE,
                         );
-                        for part in &message.parts {
-                            match &part.emote {
-                                Some(url) => match self.emotes.get(url) {
-                                    Some(emote) => {
-                                        let size = emote.texture.size_vec2();
-                                        let height = EMOTE_HEIGHT;
-                                        let frame_width = size.x / emote.frames.max(1) as f32;
-                                        let width = if size.y > 0.0 {
-                                            height * frame_width / size.y
-                                        } else {
-                                            height
-                                        };
-                                        ui.add(
-                                            egui::Image::new((
-                                                emote.texture.id(),
-                                                egui::vec2(width, height),
-                                            ))
-                                            .uv(emote.uv())
-                                            .fit_to_exact_size(egui::vec2(width, height)),
-                                        );
-                                    }
-                                    None => {
-                                        needed.push(url.clone());
-                                        ui.label(egui::RichText::new(&part.text).color(
-                                            egui::Color32::from_gray(150),
-                                        ));
-                                    }
-                                },
-                                None => {
-                                    ui.label(&part.text);
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+
+                        let height = {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                                    top_left + offset,
+                                    egui::vec2(width, 400.0),
+                                )),
+                            );
+                            child.multiply_opacity(eased);
+                            child.horizontal_wrapped(|ui| {
+                                row(ui, emotes, &mut needed, message);
+                            });
+                            child.min_rect().height()
+                        };
+
+                        ui.add_space(height);
+                    }
+                });
+        }
 
         for url in needed {
             self.request(&url);
@@ -388,6 +387,58 @@ impl Chat {
                 delays,
             });
         });
+    }
+}
+
+/// Ease-out cubic: quick off the mark, settling gently.
+fn ease_out(progress: f32) -> f32 {
+    let inverse = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - inverse * inverse * inverse
+}
+
+/// One line: the author, then their words, with emotes as pictures.
+fn row(
+    ui: &mut egui::Ui,
+    emotes: &HashMap<String, Emote>,
+    needed: &mut Vec<String>,
+    message: &Message,
+) {
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.label(
+        egui::RichText::new(format!("{}:", message.author))
+            .color(message.color)
+            .strong(),
+    );
+
+    for part in &message.parts {
+        match &part.emote {
+            Some(url) => match emotes.get(url) {
+                Some(emote) => {
+                    let size = emote.texture.size_vec2();
+                    let height = EMOTE_HEIGHT;
+                    let frame_width = size.x / emote.frames.max(1) as f32;
+                    let width = if size.y > 0.0 {
+                        height * frame_width / size.y
+                    } else {
+                        height
+                    };
+                    ui.add(
+                        egui::Image::new((emote.texture.id(), egui::vec2(width, height)))
+                            .uv(emote.uv())
+                            .fit_to_exact_size(egui::vec2(width, height)),
+                    );
+                }
+                None => {
+                    needed.push(url.clone());
+                    ui.label(
+                        egui::RichText::new(&part.text).color(egui::Color32::from_gray(150)),
+                    );
+                }
+            },
+            None => {
+                ui.label(&part.text);
+            }
+        }
     }
 }
 
@@ -711,9 +762,13 @@ fn collect_7tv(json: &serde_json::Value, urls: &mut HashMap<String, String>) {
         let (Some(name), Some(id)) = (emote["name"].as_str(), emote["id"].as_str()) else {
             continue;
         };
+        // An animated emote is drawn at 26 px, so 1x is enough and keeps all
+        // of its frames to a quarter of the memory 2x would need.
+        let animated = emote["data"]["animated"].as_bool().unwrap_or(false);
+        let size = if animated { "1x" } else { "2x" };
         urls.insert(
             name.to_string(),
-            format!("https://cdn.7tv.app/emote/{id}/2x.webp"),
+            format!("https://cdn.7tv.app/emote/{id}/{size}.webp"),
         );
     }
 }
