@@ -94,8 +94,10 @@ jobs:
           USING IT
           --------
           Type a channel and press Enter. Space pauses, F toggles fullscreen, M
-          mutes. The settings page holds the preferred quality, the ad switch and
-          an optional Twitch token. Settings live in %APPDATA%\Rustich\config.conf
+          mutes, C shows or hides the Twitch chat, and Tab switches to the next
+          recent channel (Shift+Tab goes back). The settings page holds the
+          preferred quality - Auto follows your connection - the ad switch and an
+          optional Twitch token. Settings live in %APPDATA%\Rustich\config.conf
 
           No console window opens. For console output use a terminal mode:
 
@@ -136,8 +138,10 @@ jobs:
 
           - mpv does the decoding, so no browser and no Electron
           - Twitch's ad segments are stripped from the HLS playlist by a local proxy
+          - Twitch chat with 7TV, BetterTTV and FrankerFaceZ emotes, read-only
+          - Auto quality follows the connection, Tab walks through recent channels
           - no console window behind the player
-          - memory is roughly 195 MB while playing 1080p60 (measured on macOS)
+          - memory is about 220 MB with chat open while playing 1080p60 (on macOS)
 
           \`\`\`powershell
           rustich.exe                       # open the player

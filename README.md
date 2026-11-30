@@ -1,13 +1,15 @@
 # Rustich
 
-A small Twitch player for the desktop. No browser, no Electron, no ads.
-Developed and measured on macOS; it builds for Windows and Linux too (see
+A small Twitch player for the desktop. No browser, no Electron, no ads, and its
+chat shows 7TV, BetterTTV and FrankerFaceZ emotes as pictures like Chatterino
+does. Developed and measured on macOS; it builds for Windows and Linux too (see
 [Windows](#windows) — that path is untested by me).
 
 It talks to Twitch's public GraphQL API for a playback token, runs a tiny local
 HLS proxy that drops the ad segments Twitch stitches into the stream, and hands
 the cleaned playlist to [mpv](https://mpv.io), which decodes the video and draws
-it straight into the app's own OpenGL window.
+it straight into the app's own OpenGL window. Chat is a socket and a parser, not
+a web view.
 
 Memory, measured on this machine once playback has settled (about a minute in;
 it stays flat from there):
@@ -18,6 +20,7 @@ it stays flat from there):
 | audio only | ~145 MB |
 | 720p60 | ~172 MB |
 | 1080p60 | ~195 MB |
+| 1080p60 with chat open | ~220 MB |
 
 Roughly 120 MB of that is the window itself — egui plus Apple's OpenGL driver
 and the libmpv/ffmpeg code — so it does not go to zero. Everything above it is
@@ -93,8 +96,12 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter.
 - Recent channels are one click away; the last twelve are remembered.
-- Space pauses, `F` toggles fullscreen, `M` mutes. In fullscreen the control bar
-  only appears when the pointer is near the bottom.
+- Space pauses, `F` toggles fullscreen, `M` mutes, `C` shows or hides the chat.
+- `Tab` switches to the next recent channel and `Shift+Tab` to the previous one.
+  Switching reuses the same player, so memory stays where it was.
+- Quality `Auto` starts at 720p and then follows the connection: the proxy
+  measures how fast segments actually download and steps the variant up (to
+  1080p on a good line) or down (when it cannot keep up).
 - Settings holds the preferred quality, the ad switch, the volume and an optional
   Twitch OAuth token. Turbo or subscribed accounts get served far fewer ads
   server-side; the token just makes Twitch treat you as that account.
@@ -102,6 +109,23 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
 on Linux.
+
+## Chat and emotes
+
+Chat is Twitch's IRC endpoint on port 6667, joined anonymously and read-only —
+no token, no WebSocket, no OAuth. That means you can read chat but not type in
+it; sending needs your account's token and is not implemented.
+
+Emotes come from 7TV, BetterTTV and FrankerFaceZ, both the global sets and the
+channel's own, with the channel's winning when a name collides; Twitch's own
+emotes are picked up from each message's `emotes` tag. Pictures are fetched when
+an emote first appears and cached as textures (at most 400, 200 messages kept,
+the last 80 drawn). Animated emotes show their first frame; if a picture has not
+arrived yet the word is shown instead.
+
+`rustich --chat tarik` prints a few lines and the emote sets from a terminal,
+without opening a window — the quickest way to tell chat apart from a stream
+problem.
 
 ## How the ad skipping works
 
@@ -135,7 +159,12 @@ itself (see the token setting above); this filter is for everyone else.
   24 MiB, 0 and 6 seconds of look-ahead instead, which is still a few segments
   ahead. Those three numbers are the knob if you want it smaller or safer on a
   bad connection.
+- Playback hitches had three causes, all fixed: the proxy used to hold its lock
+  while it fetched the playlist (so a segment request could wait behind a
+  network round trip), the look-ahead was 6 seconds, and mpv's properties were
+  read 120 times a second from the frame path. Now the fetch happens outside the
+  lock, the look-ahead is 12 seconds, and state is polled four times a second.
 - `RUSTICH_DEBUG=1` prints mpv's state (resolution, position, buffering, whether
   frames are actually being drawn) to stderr once a second.
-- Only live channels are supported — no VODs, no clips, no chat, no followed
-  list. It is a player, not a client.
+- Only live channels are supported — no VODs, no clips, no followed list. It is
+  a player, not a client.

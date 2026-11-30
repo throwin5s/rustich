@@ -5,14 +5,19 @@
 //! segments and hands back a playlist whose segment URIs point at `/seg/<id>`
 //! on this same server. Segments are streamed through untouched, so the proxy
 //! never holds more than one of them in memory.
+//!
+//! No network request happens while the state is locked: mpv asks for a
+//! playlist and a segment at the same time, and waiting on one behind the other
+//! was enough to make playback hitch.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ads;
 use crate::util::resolve_url;
@@ -33,6 +38,35 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+/// Download rate of the recent segments, which is what the auto quality uses.
+/// Timing how long each fetch took matters: measuring how often segments
+/// arrive would just measure the playback rate, not what the link can do.
+#[derive(Default)]
+struct Speed {
+    samples: VecDeque<(u64, f64)>,
+}
+
+impl Speed {
+    fn push(&mut self, bytes: u64, elapsed: Duration) {
+        self.samples.push_back((bytes, elapsed.as_secs_f64().max(0.001)));
+        while self.samples.len() > 12 {
+            self.samples.pop_front();
+        }
+    }
+
+    fn bytes_per_second(&self) -> f64 {
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let bytes: u64 = self.samples.iter().map(|(bytes, _)| bytes).sum();
+        let seconds: f64 = self.samples.iter().map(|(_, seconds)| seconds).sum();
+        if seconds <= 0.0 {
+            return 0.0;
+        }
+        bytes as f64 / seconds
+    }
+}
+
 struct Inner {
     port: u16,
     playlist_url: String,
@@ -44,6 +78,7 @@ struct Inner {
     next_id: u32,
     seqs: HashMap<String, u64>,
     next_seq: u64,
+    speed: Speed,
     snapshot: Snapshot,
 }
 
@@ -84,19 +119,14 @@ impl Proxy {
                 next_id: 0,
                 seqs: HashMap::new(),
                 next_seq: 0,
+                speed: Speed::default(),
                 snapshot: Snapshot::default(),
             }),
         });
 
         // Fetch once up front so a dead channel or a bad token is reported in
         // the window instead of as a silent black screen.
-        {
-            let mut inner = shared
-                .inner
-                .lock()
-                .map_err(|_| "the proxy state was poisoned".to_string())?;
-            refresh(&mut inner, &shared.agent)?;
-        }
+        refresh(&shared)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_shared = shared.clone();
@@ -132,6 +162,14 @@ impl Proxy {
         }
     }
 
+    /// Bits per second the stream is actually arriving at.
+    pub fn speed_bps(&self) -> f64 {
+        match self.shared.inner.lock() {
+            Ok(inner) => inner.speed.bytes_per_second() * 8.0,
+            Err(_) => 0.0,
+        }
+    }
+
     /// The playlist currently being served, for `--probe`.
     pub fn playlist(&self) -> String {
         match self.shared.inner.lock() {
@@ -149,23 +187,40 @@ impl Drop for Proxy {
     }
 }
 
-fn refresh(inner: &mut Inner, agent: &ureq::Agent) -> Result<(), String> {
-    let mut request = agent.get(&inner.playlist_url);
-    for (name, value) in &inner.headers {
+/// Fetches Twitch's current playlist outside the lock, then applies it.
+fn refresh(shared: &Shared) -> Result<(), String> {
+    let (url, headers) = {
+        let Ok(inner) = shared.inner.lock() else {
+            return Err("the proxy state was poisoned".to_string());
+        };
+        (inner.playlist_url.clone(), inner.headers.clone())
+    };
+
+    let body = fetch(&shared.agent, &url, &headers)?;
+
+    if let Ok(mut inner) = shared.inner.lock() {
+        apply(&mut inner, &body);
+    }
+    Ok(())
+}
+
+fn fetch(agent: &ureq::Agent, url: &str, headers: &[(String, String)]) -> Result<String, String> {
+    let mut request = agent.get(url);
+    for (name, value) in headers {
         request = request.set(name, value);
     }
 
-    let body = match request.call() {
+    match request.call() {
         Ok(response) => response
             .into_string()
-            .map_err(|e| format!("could not read Twitch's playlist: {e}"))?,
-        Err(err) => {
-            let message = describe(err);
-            inner.snapshot.error = Some(message.clone());
-            return Err(message);
-        }
-    };
+            .map_err(|err| format!("could not read Twitch's playlist: {err}")),
+        Err(err) => Err(describe(err)),
+    }
+}
 
+/// Filters the playlist and rewrites its segment URIs. No I/O, so this can hold
+/// the lock without getting in the way of a segment request.
+fn apply(inner: &mut Inner, body: &str) {
     let base = inner.playlist_url.clone();
     let port = inner.port;
     let strip_ads = inner.strip_ads;
@@ -177,7 +232,7 @@ fn refresh(inner: &mut Inner, agent: &ureq::Agent) -> Result<(), String> {
     let mut next_id = inner.next_id;
     let mut next_seq = inner.next_seq;
 
-    let filtered = ads::filter(&body, strip_ads, |uri| {
+    let filtered = ads::filter(body, strip_ads, |uri| {
         let absolute = resolve_url(&base, uri);
 
         let id = *ids.entry(absolute.clone()).or_insert_with(|| {
@@ -208,7 +263,7 @@ fn refresh(inner: &mut Inner, agent: &ureq::Agent) -> Result<(), String> {
         inner.snapshot.live = false;
         inner.snapshot.ad_break = false;
         inner.snapshot.error = Some("the stream ended".to_string());
-        return Ok(());
+        return;
     }
 
     if filtered.segments == 0 {
@@ -217,14 +272,13 @@ fn refresh(inner: &mut Inner, agent: &ureq::Agent) -> Result<(), String> {
         inner.snapshot.live = !inner.playlist.is_empty();
         inner.snapshot.ad_break = true;
         inner.snapshot.error = None;
-        return Ok(());
+        return;
     }
 
     inner.playlist = filtered.playlist;
     inner.snapshot.live = true;
     inner.snapshot.ad_break = filtered.had_ads;
     inner.snapshot.error = None;
-    Ok(())
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
@@ -253,13 +307,11 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     }
 
     if path.starts_with("/playlist.m3u8") {
-        let body = {
-            let mut inner = match shared.inner.lock() {
-                Ok(inner) => inner,
-                Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
-            };
-            let _ = refresh(&mut inner, &shared.agent);
-            inner.playlist.clone()
+        let _ = refresh(shared);
+
+        let body = match shared.inner.lock() {
+            Ok(inner) => inner.playlist.clone(),
+            Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
         };
 
         if body.is_empty() {
@@ -289,48 +341,35 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             Err(_) => return respond(&mut stream, 400, "text/plain", b"bad segment id"),
         };
 
-        let url = {
-            let inner = match shared.inner.lock() {
-                Ok(inner) => inner,
-                Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
+        let (url, headers) = {
+            let Ok(inner) = shared.inner.lock() else {
+                return respond(&mut stream, 500, "text/plain", b"proxy state lost");
             };
-            inner.segments.get(&id).cloned()
-        };
-
-        let Some(url) = url else {
-            return respond(&mut stream, 404, "text/plain", b"unknown segment");
+            match inner.segments.get(&id) {
+                Some(url) => (url.clone(), inner.headers.clone()),
+                None => return respond(&mut stream, 404, "text/plain", b"unknown segment"),
+            }
         };
 
         let mut request = shared.agent.get(&url);
-        {
-            let inner = match shared.inner.lock() {
-                Ok(inner) => inner,
-                Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
-            };
-            for (name, value) in &inner.headers {
-                request = request.set(name, value);
-            }
+        for (name, value) in &headers {
+            request = request.set(name, value);
         }
+
+        let started = Instant::now();
 
         return match request.call() {
             Ok(response) => {
                 let mut data = Vec::new();
                 if let Err(err) = response.into_reader().read_to_end(&mut data) {
-                    return respond(
-                        &mut stream,
-                        502,
-                        "text/plain",
-                        err.to_string().as_bytes(),
-                    );
+                    return respond(&mut stream, 502, "text/plain", err.to_string().as_bytes());
+                }
+                if let Ok(mut inner) = shared.inner.lock() {
+                    inner.speed.push(data.len() as u64, started.elapsed());
                 }
                 respond(&mut stream, 200, content_type(&url), &data)
             }
-            Err(err) => respond(
-                &mut stream,
-                502,
-                "text/plain",
-                describe(err).as_bytes(),
-            ),
+            Err(err) => respond(&mut stream, 502, "text/plain", describe(err).as_bytes()),
         };
     }
 
@@ -348,7 +387,12 @@ fn content_type(url: &str) -> &'static str {
     }
 }
 
-fn respond(stream: &mut TcpStream, code: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+fn respond(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",

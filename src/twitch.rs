@@ -25,6 +25,8 @@ pub struct Variant {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Quality {
+    /// Starts at 720p and lets the player step up or down as throughput allows.
+    Auto,
     Best,
     P1080,
     P720,
@@ -34,7 +36,8 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub const ALL: [Quality; 6] = [
+    pub const ALL: [Quality; 7] = [
+        Quality::Auto,
         Quality::Best,
         Quality::P1080,
         Quality::P720,
@@ -45,6 +48,7 @@ impl Quality {
 
     pub fn label(self) -> &'static str {
         match self {
+            Quality::Auto => "Auto",
             Quality::Best => "Best",
             Quality::P1080 => "1080p",
             Quality::P720 => "720p",
@@ -56,6 +60,7 @@ impl Quality {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Quality::Auto => "auto",
             Quality::Best => "best",
             Quality::P1080 => "1080",
             Quality::P720 => "720",
@@ -67,6 +72,7 @@ impl Quality {
 
     pub fn parse(s: &str) -> Quality {
         match s {
+            "auto" => Quality::Auto,
             "1080" => Quality::P1080,
             "720" => Quality::P720,
             "480" => Quality::P480,
@@ -78,6 +84,9 @@ impl Quality {
 
     fn target_height(self) -> Option<u32> {
         match self {
+            // Auto starts where most connections are comfortable; the player's
+            // own throughput measurement moves it from there.
+            Quality::Auto => Some(720),
             Quality::P1080 => Some(1080),
             Quality::P720 => Some(720),
             Quality::P480 => Some(480),

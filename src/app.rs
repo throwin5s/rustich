@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::chat::Chat;
 use crate::config::Config;
 use crate::mpv::Player;
 use crate::proxy::{Proxy, Snapshot};
@@ -29,6 +30,8 @@ enum Action {
     ToggleMute,
     Fullscreen(bool),
     SwitchVariant(usize),
+    Next(bool),
+    ToggleChat,
     ForgetEverything,
 }
 
@@ -59,6 +62,11 @@ pub struct App {
     autoplay: Option<String>,
     debug: bool,
     frames: u64,
+    chat: Option<Chat>,
+    chat_open: bool,
+    poll_at: Instant,
+    auto_at: Instant,
+    margin: f32,
 }
 
 impl App {
@@ -84,6 +92,11 @@ impl App {
             autoplay,
             debug: std::env::var_os("RUSTICH_DEBUG").is_some(),
             frames: 0,
+            chat: None,
+            chat_open: true,
+            poll_at: Instant::now(),
+            auto_at: Instant::now(),
+            margin: -1.0,
         }
     }
 
@@ -174,8 +187,20 @@ impl App {
             paused: false,
             buffering: true,
         });
+        // Keep the chat when only the quality changed.
+        if self
+            .chat
+            .as_ref()
+            .map(|chat| chat.channel != channel)
+            .unwrap_or(true)
+        {
+            self.chat = Some(Chat::new(&channel));
+        }
+
         self.stage = Stage::Playing;
         self.error = None;
+        self.auto_at = Instant::now();
+        self.margin = -1.0;
 
         self.config.remember(&channel);
         self.config.channel = channel;
@@ -188,12 +213,82 @@ impl App {
         }
         self.proxy = None;
         self.playing = None;
+        self.chat = None;
         self.stage = Stage::Idle;
     }
 
     fn stop(&mut self) {
         self.stop_playback();
         self.notice = None;
+    }
+
+    /// The next (or previous) channel in the recent list, for Tab.
+    fn next_channel(&self, forward: bool) -> Option<String> {
+        let list = &self.config.recents;
+        if list.is_empty() {
+            return None;
+        }
+        let current = self
+            .playing
+            .as_ref()
+            .map(|playing| playing.channel.clone())
+            .unwrap_or_else(|| self.config.channel.clone());
+
+        match list.iter().position(|name| name == &current) {
+            Some(index) if forward => list.get((index + 1) % list.len()).cloned(),
+            Some(index) => list.get((index + list.len() - 1) % list.len()).cloned(),
+            None if forward => list.first().cloned(),
+            None => list.last().cloned(),
+        }
+    }
+
+    /// Auto quality: follow what the stream is actually delivering. The proxy
+    /// measures its own throughput, so a connection that cannot keep up steps
+    /// the variant down, and one with room to spare steps it back up.
+    fn adapt_quality(&mut self) {
+        if self.config.quality != Quality::Auto || self.auto_at.elapsed() < Duration::from_secs(10)
+        {
+            return;
+        }
+
+        let (channel, variants, next) = {
+            let (Some(playing), Some(proxy)) = (self.playing.as_ref(), self.proxy.as_ref()) else {
+                return;
+            };
+            if !playing.loaded {
+                return;
+            }
+            let bitrate = playing
+                .variants
+                .get(playing.index)
+                .map(|variant| variant.bandwidth)
+                .unwrap_or(0);
+            let speed = proxy.speed_bps();
+            if bitrate == 0 || speed <= 0.0 {
+                return;
+            }
+
+            let current = playing.index;
+            let next = if speed < bitrate as f64 * 1.3 {
+                step_variant(&playing.variants, current, 1).filter(|index| {
+                    playing.variants[*index]
+                        .height
+                        .unwrap_or(0)
+                        .lt(&playing.variants[current].height.unwrap_or(0))
+                })
+            } else if speed > bitrate as f64 * 3.0 {
+                step_variant(&playing.variants, current, -1)
+            } else {
+                None
+            };
+
+            (playing.channel.clone(), playing.variants.clone(), next)
+        };
+
+        self.auto_at = Instant::now();
+        if let Some(index) = next {
+            self.begin(channel, variants, Some(index));
+        }
     }
 
     /// Loading, playback state mirroring and the occasional config write.
@@ -254,11 +349,22 @@ impl App {
             }
         }
 
-        if let Some(playing) = self.playing.as_mut() {
-            playing.paused = player.flag("pause").unwrap_or(playing.paused);
-            playing.buffering = player.flag("paused-for-cache").unwrap_or(false)
-                || player.flag("core-idle").unwrap_or(false);
+        if let Some(chat) = self.chat.as_mut() {
+            chat.poll(ctx);
         }
+
+        // Four times a second is plenty for a status line, and it keeps mpv's
+        // core lock out of the frame path.
+        if self.poll_at.elapsed() >= Duration::from_millis(250) {
+            self.poll_at = Instant::now();
+            if let Some(playing) = self.playing.as_mut() {
+                playing.paused = player.flag("pause").unwrap_or(playing.paused);
+                playing.buffering = player.flag("paused-for-cache").unwrap_or(false)
+                    || player.flag("core-idle").unwrap_or(false);
+            }
+        }
+
+        self.adapt_quality();
 
         if self.debug {
             self.frames += 1;
@@ -266,7 +372,7 @@ impl App {
                 if let (Some(player), Some(playing)) = (self.player.as_ref(), self.playing.as_ref())
                 {
                     eprintln!(
-                        "[rustich] frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} render_error={:?}",
+                        "[rustich] frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} margin={:?} render_error={:?}",
                         player.rendered_frames(),
                         player.number("width").map(|v| v as u32),
                         player.number("height").map(|v| v as u32),
@@ -274,6 +380,8 @@ impl App {
                         player.flag("core-idle"),
                         playing.buffering,
                         playing.loaded,
+                        playing.variants.get(playing.index).map(|v| v.label.clone()).unwrap_or_default(),
+                        player.number("video-margin-ratio-right"),
                         player.render_error(),
                     );
                 }
@@ -311,6 +419,15 @@ impl App {
                 if let Some((channel, variants)) = next {
                     self.begin(channel, variants, Some(index));
                 }
+            }
+            Action::Next(forward) => {
+                if let Some(channel) = self.next_channel(forward) {
+                    self.watch(channel);
+                }
+            }
+            Action::ToggleChat => {
+                self.chat_open = !self.chat_open;
+                self.dirty = true;
             }
             Action::ForgetEverything => {
                 self.config.recents.clear();
@@ -506,8 +623,47 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::F)) {
             *action = Some(Action::Fullscreen(!fullscreen));
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+            *action = Some(Action::ToggleChat);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+            let back = ctx.input(|i| i.modifiers.shift);
+            *action = Some(Action::Next(!back));
+        }
 
         ui_badge(&ctx, &playing, &snapshot);
+
+        if self.chat_open {
+            if let Some(chat) = self.chat.as_mut() {
+                let width = 320.0;
+                let height = (ctx.content_rect().height() - 150.0).max(120.0);
+                egui::Area::new(egui::Id::unique("rustich-chat"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_black_alpha(225))
+                            .inner_margin(egui::Margin::symmetric(8, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(width);
+                                ui.set_max_height(height);
+                                chat.ui(ui);
+                            });
+                    });
+            }
+        }
+
+        // Ask mpv to letterbox the video beside the chat rather than under it.
+        let ratio = if self.chat_open {
+            (350.0 / ctx.content_rect().width().max(1.0)).min(0.5)
+        } else {
+            0.0
+        };
+        if (ratio - self.margin).abs() > 0.005 {
+            if let Some(player) = &self.player {
+                player.set_property("video-margin-ratio-right", &format!("{ratio:.3}"));
+            }
+            self.margin = ratio;
+        }
 
         let pointer_at_bottom = ctx
             .input(|i| i.pointer.hover_pos())
@@ -624,6 +780,10 @@ fn ui_bar(
                                 }
                             });
 
+                        if ui.button("Chat").clicked() {
+                            *action = Some(Action::ToggleChat);
+                        }
+
                         let fullscreen = !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
                         if ui
                             .button(if fullscreen { "Fullscreen" } else { "Window" })
@@ -646,4 +806,19 @@ fn ui_bar(
                     });
                 });
         });
+}
+
+/// The next variant in one direction, skipping audio-only entries.
+fn step_variant(variants: &[Variant], from: usize, direction: isize) -> Option<usize> {
+    let mut index = from as isize + direction;
+
+    while index >= 0 && (index as usize) < variants.len() {
+        let candidate = index as usize;
+        if !variants[candidate].audio_only {
+            return Some(candidate);
+        }
+        index += direction;
+    }
+
+    None
 }

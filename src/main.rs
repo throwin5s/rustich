@@ -5,6 +5,7 @@
 
 mod ads;
 mod app;
+mod chat;
 mod config;
 mod mpv;
 mod proxy;
@@ -16,19 +17,25 @@ use std::io::{Read, Write};
 fn main() -> eframe::Result<()> {
     let mut autoplay = None;
     let mut probe = None;
+    let mut chat = None;
     let mut help = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--probe" => probe = args.next(),
+            "--chat" => chat = args.next(),
             "--help" | "-h" => help = true,
             other if !other.starts_with('-') => autoplay = Some(other.to_string()),
             _ => {}
         }
     }
 
-    if help || probe.is_some() || std::env::var_os("RUSTICH_DEBUG").is_some() {
+    if help
+        || probe.is_some()
+        || chat.is_some()
+        || std::env::var_os("RUSTICH_DEBUG").is_some()
+    {
         attach_console();
     }
 
@@ -39,6 +46,11 @@ fn main() -> eframe::Result<()> {
 
     if let Some(channel) = probe {
         probe_channel(&channel);
+        return Ok(());
+    }
+
+    if let Some(channel) = chat {
+        chat::probe(&channel, 12);
         return Ok(());
     }
 
@@ -78,6 +90,7 @@ fn print_help() {
     println!();
     println!("usage: rustich [channel]          open the player, optionally already watching a channel");
     println!("       rustich --probe <channel>  resolve a channel and show what would be played");
+    println!("       rustich --chat <channel>   print a few chat lines and the emotes found");
 }
 
 /// Prints what the app would play for a channel: the variants, the playlist the

@@ -366,11 +366,12 @@ impl Player {
             ("hwdec", "auto-safe"),
             ("cache", "yes"),
             // Small, bounded buffers. mpv's default is 150 MiB of demuxer cache
-            // and 50 MiB of seek-back history; for a live stream a few seconds
-            // of look-ahead is plenty, and there is nothing to seek back into.
+            // and 50 MiB of seek-back history; for a live stream a dozen seconds
+            // of look-ahead is plenty to ride out a hiccup, and there is nothing
+            // to seek back into.
             ("demuxer-max-bytes", "24MiB"),
             ("demuxer-max-back-bytes", "0"),
-            ("demuxer-readahead-secs", "6"),
+            ("demuxer-readahead-secs", "12"),
             ("ytdl", "no"),
             ("keep-open", "no"),
             ("audio-client-name", "Rustich"),
