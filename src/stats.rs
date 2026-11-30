@@ -1,25 +1,80 @@
-//! Watch time per channel.
+//! Watch time per channel, kept per hour and per day.
 //!
-//! Stored as `channel=milliseconds` lines next to the settings, flushed every
-//! few seconds, when the channel changes and on the way out, so closing the app
-//! cannot lose more than a few seconds of it.
+//! `stats.conf` holds `2025-11-30T14 tarik=1234567` for the last two weeks of
+//! hours and `2025-11-30 tarik=1234567` for days, both in milliseconds. A plain
+//! `tarik=1234567` line from an older version counts as today. Hours are pruned
+//! after two weeks because their day has them summed up already, so the file
+//! grows by a few lines a day rather than a few thousand.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::clock;
+
+const KEEP_HOUR_DAYS: i64 = 14;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    Day,
+    Week,
+    Month,
+    Year,
+    All,
+}
+
+impl Range {
+    pub const ALL: [Range; 5] = [
+        Range::Day,
+        Range::Week,
+        Range::Month,
+        Range::Year,
+        Range::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Range::Day => "Day",
+            Range::Week => "Week",
+            Range::Month => "Month",
+            Range::Year => "Year",
+            Range::All => "All",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Range::Day => "today, hour by hour",
+            Range::Week => "the last seven days",
+            Range::Month => "the last thirty days",
+            Range::Year => "the last twelve months",
+            Range::All => "everything recorded",
+        }
+    }
+}
+
 pub struct Stats {
-    millis: HashMap<String, u64>,
+    /// Hours since 1970-01-01 00:00, local.
+    hours: BTreeMap<i64, HashMap<String, u64>>,
+    /// Days since 1970-01-01, local.
+    days: BTreeMap<i64, HashMap<String, u64>>,
+    /// The current hour, refreshed now and then so the hot path stays cheap.
+    clock: (i64, i64),
+    clock_at: Instant,
     dirty: bool,
-    last_save: Instant,
+    save_at: Instant,
 }
 
 impl Stats {
     pub fn load() -> Stats {
+        let (day, hour) = clock::now();
         let mut stats = Stats {
-            millis: HashMap::new(),
+            hours: BTreeMap::new(),
+            days: BTreeMap::new(),
+            clock: (day, hour),
+            clock_at: Instant::now(),
             dirty: false,
-            last_save: Instant::now(),
+            save_at: Instant::now(),
         };
 
         let Some(path) = path() else { return stats };
@@ -27,18 +82,65 @@ impl Stats {
             return stats;
         };
 
+        let mut migrated = false;
+
         for line in text.lines() {
-            let Some((channel, millis)) = line.rsplit_once('=') else {
+            let Some((key, millis)) = line.rsplit_once('=') else {
                 continue;
             };
             let Ok(millis) = millis.trim().parse::<u64>() else {
                 continue;
             };
-            if !channel.trim().is_empty() && millis > 0 {
-                stats.millis.insert(channel.trim().to_string(), millis);
+            if millis == 0 {
+                continue;
+            }
+
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+
+            let (stamp, channel) = match key.rsplit_once(' ') {
+                Some((stamp, channel)) => (stamp, channel),
+                None => {
+                    migrated = true;
+                    ("", key)
+                }
+            };
+            if channel.is_empty() {
+                continue;
+            }
+
+            if stamp.is_empty() {
+                // An older file has no dates; count it as today rather than
+                // throwing it away.
+                *stats
+                    .days
+                    .entry(day)
+                    .or_default()
+                    .entry(channel.to_string())
+                    .or_default() += millis;
+                continue;
+            }
+
+            if let Some((day, hour)) = parse_hour(stamp) {
+                *stats
+                    .hours
+                    .entry(day * 24 + hour)
+                    .or_default()
+                    .entry(channel.to_string())
+                    .or_default() += millis;
+            } else if let Some(day) = parse_day(stamp) {
+                *stats
+                    .days
+                    .entry(day)
+                    .or_default()
+                    .entry(channel.to_string())
+                    .or_default() += millis;
             }
         }
 
+        stats.dirty = migrated;
         stats
     }
 
@@ -46,12 +148,30 @@ impl Stats {
         if millis == 0 || channel.is_empty() {
             return;
         }
-        *self.millis.entry(channel.to_string()).or_default() += millis;
+
+        if self.clock_at.elapsed() > Duration::from_secs(20) {
+            self.clock = clock::now();
+            self.clock_at = Instant::now();
+        }
+        let (day, hour) = self.clock;
+
+        *self
+            .hours
+            .entry(day * 24 + hour)
+            .or_default()
+            .entry(channel.to_string())
+            .or_default() += millis;
+        *self
+            .days
+            .entry(day)
+            .or_default()
+            .entry(channel.to_string())
+            .or_default() += millis;
         self.dirty = true;
     }
 
     pub fn save_if_due(&mut self) {
-        if self.dirty && self.last_save.elapsed() > Duration::from_secs(5) {
+        if self.dirty && self.save_at.elapsed() > Duration::from_secs(5) {
             self.save();
         }
     }
@@ -62,37 +182,166 @@ impl Stats {
             let _ = std::fs::create_dir_all(dir);
         }
 
+        let (today, _) = clock::now();
+        let keep_from = today - KEEP_HOUR_DAYS;
+        self.hours.retain(|hour, _| hour.div_euclid(24) >= keep_from);
+
         let mut text = String::new();
-        for (channel, millis) in &self.millis {
-            text.push_str(&format!("{channel}={millis}\n"));
+        for (hour, channels) in &self.hours {
+            let (day, hour_of_day) = (hour.div_euclid(24), hour.rem_euclid(24));
+            for (channel, millis) in channels {
+                text.push_str(&format!(
+                    "{} {}={}\n",
+                    clock::hour_key(day, hour_of_day),
+                    channel,
+                    millis
+                ));
+            }
+        }
+        for (day, channels) in &self.days {
+            for (channel, millis) in channels {
+                text.push_str(&format!("{} {}={}\n", clock::day_key(*day), channel, millis));
+            }
         }
 
         if std::fs::write(path, text).is_ok() {
             self.dirty = false;
-            self.last_save = Instant::now();
+            self.save_at = Instant::now();
         }
     }
 
-    /// Channel and watched time, longest first.
-    pub fn rows(&self) -> Vec<(String, u64)> {
+    /// Millis watched in the range, every channel together.
+    pub fn total(&self, range: Range) -> u64 {
+        self.totals(range).values().sum()
+    }
+
+    /// Channel and watched time in the range, longest first.
+    pub fn rows(&self, range: Range) -> Vec<(String, u64)> {
         let mut rows: Vec<(String, u64)> = self
-            .millis
-            .iter()
-            .map(|(channel, millis)| (channel.clone(), *millis))
+            .totals(range)
+            .into_iter()
+            .map(|(channel, millis)| (channel, millis))
             .collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         rows
     }
 
-    pub fn total_millis(&self) -> u64 {
-        self.millis.values().sum()
+    /// The bars: one per hour for today, per day for a week or a month, per
+    /// month for a year or for everything.
+    pub fn buckets(&self, range: Range) -> Vec<(String, u64)> {
+        let (today, hour) = clock::now();
+
+        match range {
+            Range::Day => (0..=hour)
+                .map(|hour_of_day| {
+                    let value = self
+                        .hours
+                        .get(&(today * 24 + hour_of_day))
+                        .map(|channels| channels.values().sum())
+                        .unwrap_or(0);
+                    (format!("{hour_of_day:02}"), value)
+                })
+                .collect(),
+
+            Range::Week | Range::Month => {
+                let span = if range == Range::Week { 7 } else { 30 };
+                (0..span)
+                    .rev()
+                    .map(|back| {
+                        let day = today - back;
+                        let value = self
+                            .days
+                            .get(&day)
+                            .map(|channels| channels.values().sum())
+                            .unwrap_or(0);
+                        let label = if range == Range::Week {
+                            clock::label_weekday(day)
+                        } else {
+                            clock::label_day(day)
+                        };
+                        (label, value)
+                    })
+                    .collect()
+            }
+
+            Range::Year | Range::All => {
+                let from = if range == Range::Year {
+                    today - 364
+                } else {
+                    i64::MIN
+                };
+
+                let mut months: BTreeMap<i64, u64> = BTreeMap::new();
+                for (day, channels) in self.days.range(from..=today) {
+                    let (year, month, _) = clock::civil_from_days(*day);
+                    *months.entry(year * 12 + month - 1).or_default() +=
+                        channels.values().sum::<u64>();
+                }
+
+                // A chart of everything needs the years on the labels, a chart
+                // of one year does not.
+                let with_year = months.len() > 12;
+
+                months
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let (year, month) = (key.div_euclid(12), key.rem_euclid(12) + 1);
+                        (clock::label_month(year, month, with_year), value)
+                    })
+                    .collect()
+            }
+        }
     }
 
     pub fn clear(&mut self) {
-        self.millis.clear();
+        self.hours.clear();
+        self.days.clear();
         self.dirty = true;
         self.save();
     }
+
+    fn totals(&self, range: Range) -> HashMap<String, u64> {
+        let mut totals: HashMap<String, u64> = HashMap::new();
+
+        if range == Range::Day {
+            let (today, _) = clock::now();
+            for (_, channels) in self.hours.range(today * 24..=today * 24 + 23) {
+                for (channel, millis) in channels {
+                    *totals.entry(channel.clone()).or_default() += millis;
+                }
+            }
+            return totals;
+        }
+
+        let (today, _) = clock::now();
+        let from = match range {
+            Range::Week => today - 6,
+            Range::Month => today - 29,
+            Range::Year => today - 364,
+            _ => i64::MIN,
+        };
+
+        for (_, channels) in self.days.range(from..=today) {
+            for (channel, millis) in channels {
+                *totals.entry(channel.clone()).or_default() += millis;
+            }
+        }
+
+        totals
+    }
+}
+
+fn parse_day(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    Some(clock::days_from_civil(year, month, day))
+}
+
+fn parse_hour(text: &str) -> Option<(i64, i64)> {
+    let (date, hour) = text.split_once('T')?;
+    Some((parse_day(date)?, hour.parse().ok()?))
 }
 
 fn path() -> Option<PathBuf> {
@@ -117,6 +366,36 @@ pub fn format_duration(millis: u64) -> String {
 mod tests {
     use super::*;
 
+    fn stats_with(entries: &[(i64, &str, u64)]) -> Stats {
+        let mut stats = Stats {
+            hours: BTreeMap::new(),
+            days: BTreeMap::new(),
+            clock: clock::now(),
+            clock_at: Instant::now(),
+            dirty: false,
+            save_at: Instant::now(),
+        };
+
+        for (day, channel, millis) in entries {
+            for hour in 0..24 {
+                *stats
+                    .hours
+                    .entry(day * 24 + hour)
+                    .or_default()
+                    .entry(channel.to_string())
+                    .or_default() += millis / 24;
+            }
+            *stats
+                .days
+                .entry(*day)
+                .or_default()
+                .entry(channel.to_string())
+                .or_default() += millis;
+        }
+
+        stats
+    }
+
     #[test]
     fn durations_read_naturally() {
         assert_eq!(format_duration(45_000), "45s");
@@ -126,20 +405,39 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_longest_first() {
-        let mut stats = Stats {
-            millis: HashMap::new(),
-            dirty: false,
-            last_save: Instant::now(),
-        };
-        stats.millis.insert("b".into(), 2000);
-        stats.millis.insert("a".into(), 1000);
-        stats.millis.insert("c".into(), 3000);
+    fn ranges_drop_old_days() {
+        let today = clock::now().0;
+        let stats = stats_with(&[
+            (today, "today", 3_600_000),
+            (today - 3, "three days ago", 1_800_000),
+            (today - 40, "forty days ago", 900_000),
+        ]);
 
-        let rows = stats.rows();
-        assert_eq!(rows[0].0, "c");
-        assert_eq!(rows[1].0, "b");
-        assert_eq!(rows[2].0, "a");
-        assert_eq!(stats.total_millis(), 6000);
+        assert_eq!(stats.rows(Range::Week).len(), 2);
+        assert_eq!(stats.rows(Range::Month).len(), 2);
+        assert_eq!(stats.rows(Range::Year).len(), 3);
+        assert_eq!(stats.rows(Range::All).len(), 3);
+
+        // The week holds the newest first.
+        let week = stats.rows(Range::Week);
+        assert_eq!(week[0].0, "today");
+        assert_eq!(week[1].0, "three days ago");
+        assert_eq!(stats.total(Range::Week), 5_400_000);
+
+        // A year of it is the bar chart's twelve months.
+        assert!(stats.buckets(Range::Year).len() <= 12);
+        assert!(stats.buckets(Range::Week).len() == 7);
+        assert!(stats.buckets(Range::Month).len() == 30);
+        assert!(stats.buckets(Range::Day).len() >= 1);
+    }
+
+    #[test]
+    fn dates_round_trip() {
+        for day in [0, 10_000, 20_000, -5] {
+            let (year, month, date) = clock::civil_from_days(day);
+            assert_eq!(clock::days_from_civil(year, month, date), day);
+        }
+        assert_eq!(clock::day_key(0), "1970-01-01");
+        assert_eq!(clock::weekday(0), 3); // a Thursday
     }
 }

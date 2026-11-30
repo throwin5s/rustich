@@ -92,6 +92,7 @@ pub struct App {
     last_painted: u64,
     view: View,
     stats_open: bool,
+    stats_range: stats::Range,
     settings_open: bool,
     stats: Stats,
     awake: KeepAwake,
@@ -118,6 +119,7 @@ impl App {
         let mut app = App {
             view: View::Watch,
             stats_open: false,
+            stats_range: stats::Range::Week,
             settings_open: false,
             stats: Stats::load(),
             awake: KeepAwake::new(),
@@ -574,7 +576,7 @@ impl App {
                 {
                     let watched: u64 = self
                         .stats
-                        .rows()
+                        .rows(stats::Range::All)
                         .into_iter()
                         .find(|(channel, _)| channel == &playing.channel)
                         .map(|(_, millis)| millis)
@@ -682,57 +684,76 @@ impl App {
         }
     }
 
-    /// The watch-time table, shared by the Stats tab and the overlay that can be
-    /// opened without stopping the stream.
-    fn stats_panel(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        let rows = self.stats.rows();
+    /// Watch time: a range, a bar chart of it, and the channels in it. Shared by
+    /// the Stats tab and the panel that opens over the stream.
+    fn stats_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        ui.horizontal(|ui| {
+            for range in stats::Range::ALL {
+                if ui
+                    .selectable_label(self.stats_range == range, range.label())
+                    .on_hover_text(range.hint())
+                    .clicked()
+                {
+                    self.stats_range = range;
+                }
+            }
+        });
 
+        ui.add_space(8.0);
+        let buckets = self.stats.buckets(self.stats_range);
+        stats_chart(ui, &buckets);
+
+        ui.add_space(10.0);
         ui.label(
             egui::RichText::new(format!(
-                "{} in total",
-                stats::format_duration(self.stats.total_millis())
+                "{} watched — {}",
+                stats::format_duration(self.stats.total(self.stats_range)),
+                self.stats_range.hint()
             ))
             .color(theme::MUTED),
         );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
+        let rows = self.stats.rows(self.stats_range);
         if rows.is_empty() {
-            ui.label(egui::RichText::new("Nothing watched yet.").color(theme::MUTED));
-            return;
+            ui.label(egui::RichText::new("Nothing watched in this range.").color(theme::MUTED));
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("rustich-stats")
+                        .num_columns(3)
+                        .spacing([18.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (channel, millis) in &rows {
+                                ui.label(egui::RichText::new(channel).strong());
+                                ui.label(stats::format_duration(*millis));
+                                if ui.small_button("watch").clicked() {
+                                    *action = Some(Action::Watch(channel.clone()));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
         }
 
-        egui::ScrollArea::vertical()
-            .max_height(360.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("rustich-stats")
-                    .num_columns(3)
-                    .spacing([20.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for (channel, millis) in &rows {
-                            ui.label(egui::RichText::new(channel).strong());
-                            ui.label(stats::format_duration(*millis));
-                            if ui.small_button("watch").clicked() {
-                                *action = Some(Action::Watch(channel.clone()));
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
-
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         if ui
             .small_button("reset all")
-            .on_hover_text("clear the watch time for every channel")
+            .on_hover_text("clear every recorded hour and day")
             .clicked()
         {
             *action = Some(Action::ResetStats);
         }
         ui.label(
-            egui::RichText::new("Time counts while a stream plays and is not paused or buffering.")
-                .small()
-                .color(theme::FAINT),
+            egui::RichText::new(
+                "Time counts while mpv plays; a pause or a rebuffer adds nothing. Hours are kept \
+                 for two weeks, days for good.",
+            )
+            .small()
+            .color(theme::FAINT),
         );
     }
 
@@ -1331,6 +1352,71 @@ fn step_variant(variants: &[Variant], from: usize, direction: isize) -> Option<u
     }
 
     None
+}
+
+/// A bar for each bucket: hours of today, days of a week or a month, months of
+/// a year or of everything.
+fn stats_chart(ui: &mut egui::Ui, buckets: &[(String, u64)]) {
+    let height = 132.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(10), theme::CARD);
+
+    let max = buckets.iter().map(|(_, millis)| *millis).max().unwrap_or(0);
+    if max == 0 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "nothing watched in this range yet",
+            egui::FontId::proportional(12.0),
+            theme::FAINT,
+        );
+        return;
+    }
+
+    let count = buckets.len().max(1);
+    let slot = rect.width() / count as f32;
+    let width = (slot * 0.55).clamp(2.0, 26.0);
+    let floor = rect.bottom() - 22.0;
+    let span = (floor - (rect.top() + 12.0)).max(1.0);
+
+    for (index, (label, millis)) in buckets.iter().enumerate() {
+        let fraction = *millis as f32 / max as f32;
+        let bar_height = (span * fraction).max(if *millis > 0 { 2.0 } else { 0.0 });
+        let center = rect.left() + slot * (index as f32 + 0.5);
+
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(center - width * 0.5, floor - bar_height),
+                egui::pos2(center + width * 0.5, floor),
+            ),
+            egui::CornerRadius::same(3),
+            theme::ACCENT,
+        );
+
+        // Only every few labels, or 30 bars become unreadable.
+        let step = (count / 6).max(1);
+        if index % step == 0 || index + 1 == count {
+            painter.text(
+                egui::pos2(center, rect.bottom() - 9.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(9.5),
+                theme::FAINT,
+            );
+        }
+    }
+
+    if let Some(pos) = response.hover_pos() {
+        let index = (((pos.x - rect.left()) / slot) as usize).min(count - 1);
+        if let Some((label, millis)) = buckets.get(index) {
+            response.on_hover_text(format!("{label} · {}", stats::format_duration(*millis)));
+        }
+    }
 }
 
 /// Where the settings live, for the line at the bottom of the panel.

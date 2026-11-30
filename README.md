@@ -116,12 +116,19 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 The window is dark and softly rounded, with Twitch purple on whatever you press
 and the platform's own UI font — no skin, no theme setting to fiddle with.
 
-- The `Stats` tab counts watch time per channel, longest first, with the total at
-  the top. What counts is mpv's own playback position advancing, so a pause, a
-  rebuffer or a stalled connection adds nothing by itself, and a jump to the live
-  edge after an ad break cannot add time that was not watched. While
-  watching, `S` or the bar's *Stats* button opens the same table over the video —
-  the stream keeps playing behind it.
+- The `Stats` tab draws watch time as a bar chart, with the channels behind it
+  listed longest first, over `Day` (today, hour by hour), `Week` (the last seven
+  days), `Month` (the last thirty), `Year` (the last twelve months) or `All`
+  (everything recorded). Hover a bar for its figure, and every row has a `watch`
+  button. While watching, `S` or the bar's *Stats* button opens the same panel
+  over the video — the stream keeps playing behind it.
+- What counts is mpv's own playback position advancing, so a pause, a rebuffer or
+  a stalled connection adds nothing by itself, and a jump to the live edge after
+  an ad break cannot add time that was not watched.
+- Time is kept per hour and per day in your own time zone, so "today" is your day
+  and not a UTC one: the last two weeks of hours are kept and also folded into
+  the day they belong to, and days are kept for good. A `stats.conf` written by
+  an older version counts as today rather than being thrown away.
 
 Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
