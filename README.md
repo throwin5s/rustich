@@ -116,8 +116,10 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 The window is dark and softly rounded, with Twitch purple on whatever you press
 and the platform's own UI font — no skin, no theme setting to fiddle with.
 
-- The `Stats` tab counts watch time per channel (only while a stream is playing
-  and not paused or buffering), longest first, with the total at the top. While
+- The `Stats` tab counts watch time per channel, longest first, with the total at
+  the top. What counts is mpv's own playback position advancing, so a pause, a
+  rebuffer or a stalled connection adds nothing by itself, and a jump to the live
+  edge after an ad break cannot add time that was not watched. While
   watching, `S` or the bar's *Stats* button opens the same table over the video —
   the stream keeps playing behind it.
 
@@ -221,8 +223,16 @@ itself (see the token setting above); this filter is for everyone else.
   network round trip), the look-ahead was 6 seconds, and mpv's properties were
   read 120 times a second from the frame path. Now the fetch happens outside the
   lock, the look-ahead is 12 seconds, and state is polled four times a second.
+- Watch time was under-counting by half before: it compared each step of mpv's
+  position with the time since the last frame of the UI, but mpv moves that
+  position once per decoded frame, at 60 Hz, while the window paints faster than
+  that — so every other frame's worth was thrown away. Each step may now be up to
+  two seconds (a jump to the live edge is still capped), and the totals are
+  written every five seconds, on a channel change and on the way out instead of
+  every twenty.
 - `RUSTICH_DEBUG=1` prints the UI font, and mpv's state (resolution, position,
-  buffering, whether frames are actually being drawn) to stderr once a second.
+  buffering, whether frames are actually being drawn, and the watch time counted
+  for the channel) to stderr once a second.
 - A window in the background asks for one frame every 250 ms instead of as fast
   as it can paint, so a minimised or hidden player does not spin the CPU.
 - The display no longer sleeps mid-stream. libmpv draws through the render API,

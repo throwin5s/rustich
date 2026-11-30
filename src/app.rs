@@ -65,6 +65,7 @@ struct Playing {
     loaded: bool,
     paused: bool,
     buffering: bool,
+    position: Option<f64>,
 }
 
 pub struct App {
@@ -223,6 +224,10 @@ impl App {
     }
 
     fn begin(&mut self, channel: String, variants: Vec<Variant>, index: Option<usize>) {
+        // Whatever was watched on the previous channel is written now, so a
+        // switch cannot lose it.
+        self.stats.save();
+
         let Some(index) = index.or_else(|| self.config.quality.pick(&variants)) else {
             self.stage = Stage::Idle;
             self.error = Some("this channel has no playable stream".to_string());
@@ -277,6 +282,7 @@ impl App {
             loaded: false,
             paused: false,
             buffering: true,
+            position: None,
         });
         // Keep the chat when only the quality changed.
         if self
@@ -527,17 +533,35 @@ impl App {
                 playing.buffering = player.flag("paused-for-cache").unwrap_or(false)
                     || player.flag("core-idle").unwrap_or(false);
             }
+
         }
 
-        // Watch time only counts while something is actually playing.
+        // Watch time is what mpv actually played: if the position does not
+        // advance, nothing is counted, so a pause, a rebuffer or a stall drops
+        // out by itself instead of depending on the flags we happen to have
+        // sampled.
+        //
+        // The cap per step is not the tick interval: mpv moves `time-pos` once
+        // per decoded frame, so at 60 fps with a window painting faster than
+        // that, a step can be larger than the time since the last tick and
+        // clamping to it would throw half of every frame away. A couple of
+        // seconds leaves room for that and for a tick that arrives late, while
+        // a jump to the live edge after an ad break still cannot count as more
+        // than that.
         let now = Instant::now();
-        let watched = now.duration_since(self.watch_at).as_millis() as u64;
+        let wall = now.duration_since(self.watch_at).as_secs_f64();
         self.watch_at = now;
 
-        if let Some(playing) = self.playing.as_ref() {
-            if !playing.paused && !playing.buffering {
-                self.stats.add(&playing.channel, watched);
+        let position = player.number("time-pos");
+        if let Some(playing) = self.playing.as_mut() {
+            if let (Some(position), Some(previous)) = (position, playing.position) {
+                let advanced = (position - previous).clamp(0.0, wall.max(2.0));
+                let millis = (advanced * 1000.0) as u64;
+                if millis > 0 {
+                    self.stats.add(&playing.channel, millis);
+                }
             }
+            playing.position = position;
         }
         self.awake.set(true);
 
@@ -548,8 +572,16 @@ impl App {
             if self.frames % 60 == 0 {
                 if let (Some(player), Some(playing)) = (self.player.as_ref(), self.playing.as_ref())
                 {
+                    let watched: u64 = self
+                        .stats
+                        .rows()
+                        .into_iter()
+                        .find(|(channel, _)| channel == &playing.channel)
+                        .map(|(_, millis)| millis)
+                        .unwrap_or(0);
                     eprintln!(
-                        "[rustich] frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} margin={:?} render_error={:?}",
+                        "[rustich] watch={}ms frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} margin={:?} render_error={:?}",
+                        watched,
                         player.rendered_frames(),
                         player.number("width").map(|v| v as u32),
                         player.number("height").map(|v| v as u32),
@@ -1108,6 +1140,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.stats.save();
+        self.config.save();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick(ctx);
     }

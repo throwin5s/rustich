@@ -1,7 +1,8 @@
 //! Watch time per channel.
 //!
-//! Stored as `channel=milliseconds` lines next to the settings, written a few
-//! seconds apart so a long session does not rewrite the file every frame.
+//! Stored as `channel=milliseconds` lines next to the settings, flushed every
+//! few seconds, when the channel changes and on the way out, so closing the app
+//! cannot lose more than a few seconds of it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,7 +51,7 @@ impl Stats {
     }
 
     pub fn save_if_due(&mut self) {
-        if self.dirty && self.last_save.elapsed() > Duration::from_secs(20) {
+        if self.dirty && self.last_save.elapsed() > Duration::from_secs(5) {
             self.save();
         }
     }
