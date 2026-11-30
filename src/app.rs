@@ -67,11 +67,18 @@ pub struct App {
     poll_at: Instant,
     auto_at: Instant,
     margin: f32,
+    last_painted: u64,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, autoplay: Option<String>) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        if let Some(font) = crate::fonts::install(&cc.egui_ctx) {
+            if std::env::var_os("RUSTICH_DEBUG").is_some() {
+                eprintln!("[rustich] ui font: {font}");
+            }
+        }
 
         let config = Config::load();
         let channel_input = config.channel.clone();
@@ -97,6 +104,7 @@ impl App {
             poll_at: Instant::now(),
             auto_at: Instant::now(),
             margin: -1.0,
+            last_painted: 0,
         }
     }
 
@@ -324,7 +332,25 @@ impl App {
         if self.stage != Stage::Playing {
             return;
         }
-        ctx.request_repaint();
+
+        // Ask for the next frame only when the last one was really painted.
+        // eframe runs no pass for a hidden or minimised window, so requesting
+        // a repaint unconditionally leaves the app spinning at 100% CPU while
+        // it sits in the background.
+        // A player that could not embed falls back to its own window and never
+        // bumps the counter, so keep repainting the controls at full rate.
+        let embedded = self
+            .player
+            .as_ref()
+            .map(|player| player.render_error().is_none())
+            .unwrap_or(false);
+        let painted = self.player.as_ref().map(|p| p.rendered_frames()).unwrap_or(0);
+        if painted != self.last_painted || !embedded {
+            self.last_painted = painted;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
 
         let Some(player) = self.player.as_ref() else {
             return;

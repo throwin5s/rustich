@@ -110,6 +110,19 @@ Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
 on Linux.
 
+## Fonts
+
+The UI uses the system font: SF Pro on macOS (`/System/Library/Fonts/SFNS.ttf`)
+and Segoe UI Variable on Windows, with egui's bundled fonts kept behind it for
+emoji and anything the system font does not cover.
+
+SF Pro does not exist on Windows and Apple's licence does not allow shipping it
+with an application, so the release cannot include it. If you own a copy, drop
+it into the settings folder's `fonts/` directory — `%APPDATA%\Rustich\fonts`
+on Windows, `~/Library/Application Support/Rustich/fonts` on macOS — and it
+becomes the UI font (any `.ttf` or `.otf` there wins over the system font,
+alphabetically first if there are several).
+
 ## Chat and emotes
 
 Chat is Twitch's IRC endpoint on port 6667, joined anonymously and read-only —
@@ -164,7 +177,9 @@ itself (see the token setting above); this filter is for everyone else.
   network round trip), the look-ahead was 6 seconds, and mpv's properties were
   read 120 times a second from the frame path. Now the fetch happens outside the
   lock, the look-ahead is 12 seconds, and state is polled four times a second.
-- `RUSTICH_DEBUG=1` prints mpv's state (resolution, position, buffering, whether
-  frames are actually being drawn) to stderr once a second.
+- `RUSTICH_DEBUG=1` prints the UI font, and mpv's state (resolution, position,
+  buffering, whether frames are actually being drawn) to stderr once a second.
+- A window in the background asks for one frame every 250 ms instead of as fast
+  as it can paint, so a minimised or hidden player does not spin the CPU.
 - Only live channels are supported — no VODs, no clips, no followed list. It is
   a player, not a client.

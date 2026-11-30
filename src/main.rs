@@ -6,6 +6,7 @@
 mod ads;
 mod app;
 mod chat;
+mod fonts;
 mod config;
 mod mpv;
 mod proxy;
