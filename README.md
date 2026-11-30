@@ -162,8 +162,12 @@ emotes are picked up from each message's `emotes` tag. Pictures are fetched when
 an emote first appears and cached as textures (at most 400, 200 messages kept,
 the last 80 drawn). Animated emotes actually animate: every frame is decoded into
 one texture and shown through a moving window, up to 48 frames per emote and 60
-animated emotes at a time. Settings → *Animate chat emotes* turns it off (the
-first frame is used instead). If a picture has not arrived yet the word is shown.
+animated emotes at a time. If a picture has not arrived yet the word is shown.
+
+New chat lines fade in over about a fifth of a second, sliding the last few
+pixels into place, so a busy chat reads as movement rather than a jump. Settings
+has a switch for each: *Animate chat emotes* (the frames) and *Fade in new chat
+lines* (the arrival).
 
 `rustich --chat tarik` prints a few lines and the emote sets from a terminal,
 without opening a window — the quickest way to tell chat apart from a stream

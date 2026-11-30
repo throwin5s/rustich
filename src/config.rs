@@ -15,6 +15,7 @@ pub struct Config {
     pub muted: bool,
     pub auto_update: bool,
     pub animate_emotes: bool,
+    pub animate_messages: bool,
     pub recents: Vec<String>,
 }
 
@@ -29,6 +30,7 @@ impl Default for Config {
             muted: false,
             auto_update: true,
             animate_emotes: true,
+            animate_messages: true,
             recents: Vec::new(),
         }
     }
@@ -84,6 +86,7 @@ impl Config {
                 "muted" => config.muted = value == "1",
                 "auto_update" => config.auto_update = value == "1",
                 "animate_emotes" => config.animate_emotes = value == "1",
+                "animate_messages" => config.animate_messages = value == "1",
                 "recent" if !value.is_empty() => {
                     let name = value.to_string();
                     if !config.recents.contains(&name) {
@@ -115,6 +118,10 @@ impl Config {
         out.push_str(&format!(
             "animate_emotes={}\n",
             if self.animate_emotes { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "animate_messages={}\n",
+            if self.animate_messages { 1 } else { 0 }
         ));
         for recent in &self.recents {
             out.push_str(&format!("recent={recent}\n"));

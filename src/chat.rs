@@ -21,6 +21,10 @@ const VISIBLE_MESSAGES: usize = 80;
 const MAX_TEXTURES: usize = 400;
 const EMOTE_HEIGHT: f32 = 26.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
+/// How long a new line takes to fade and slide into place, in seconds.
+const ENTRANCE: f32 = 0.18;
+/// Pixels a new line slides in from, so the movement is noticeable but small.
+const ENTRANCE_SLIDE: f32 = 10.0;
 /// Emotes that keep their frames; the rest fall back to the first one.
 const MAX_ANIMATED: usize = 60;
 /// Frames kept per emote, which bounds both memory and decode time.
@@ -37,6 +41,14 @@ pub struct Message {
     text: String,
     native: Vec<(String, String)>,
     parts: Vec<Part>,
+    arrived: Instant,
+}
+
+impl Message {
+    /// 0 while the line is arriving, 1 once it has settled.
+    fn entrance(&self) -> f32 {
+        (self.arrived.elapsed().as_secs_f32() / ENTRANCE).clamp(0.0, 1.0)
+    }
 }
 
 /// One emote picture. Animated ones keep every frame side by side in a single
@@ -84,6 +96,7 @@ pub struct Chat {
     emote_urls: HashMap<String, String>,
     emotes: HashMap<String, Emote>,
     animate: bool,
+    animate_messages: bool,
     requested: HashSet<String>,
     emotes_dirty: bool,
     emote_thread: bool,
@@ -109,7 +122,7 @@ struct Loaded {
 }
 
 impl Chat {
-    pub fn new(channel: &str, animate: bool) -> Chat {
+    pub fn new(channel: &str, animate: bool, animate_messages: bool) -> Chat {
         let (tx, rx) = mpsc::channel();
         let (images_tx, images_rx) = mpsc::channel();
 
@@ -129,21 +142,24 @@ impl Chat {
             emote_urls: HashMap::new(),
             emotes: HashMap::new(),
             animate,
+            animate_messages,
             requested: HashSet::new(),
             emotes_dirty: false,
             emote_thread: false,
         }
     }
 
-    /// Turning animation off (or on) drops what is cached so the visible
-    /// emotes are fetched again and redrawn the other way.
-    pub fn set_animate(&mut self, animate: bool) {
-        if self.animate == animate {
-            return;
+    /// The two chat switches: emotes that move, and new lines that fade in.
+    /// Turning emote animation off drops what is cached, so the visible emotes
+    /// are fetched again and drawn as stills.
+    pub fn set_animation(&mut self, emotes: bool, messages: bool) {
+        self.animate_messages = messages;
+
+        if self.animate != emotes {
+            self.animate = emotes;
+            self.emotes.clear();
+            self.requested.clear();
         }
-        self.animate = animate;
-        self.emotes.clear();
-        self.requested.clear();
     }
 
     /// Drains what the network threads produced and turns finished downloads
@@ -163,12 +179,14 @@ impl Chat {
                         .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
                         .unwrap_or_else(|| author_color(&author));
                     let parts = build_parts(&text, &self.emote_urls, &emotes);
+                    let arrived = Instant::now();
                     self.messages.push_back(Message {
                         author,
                         color,
                         text,
                         native: emotes,
                         parts,
+                        arrived,
                     });
                     added += 1;
                 }
@@ -264,8 +282,24 @@ impl Chat {
             .show(ui, |ui| {
                 let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
                 for message in self.messages.iter().skip(start) {
+                    // A new line fades in and slides its last few pixels into
+                    // place; older lines are drawn as they are.
+                    let progress = if self.animate_messages {
+                        message.entrance()
+                    } else {
+                        1.0
+                    };
+                    let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
+                    if progress < 1.0 {
+                        ui.ctx().request_repaint();
+                    }
+
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
+                        if progress < 1.0 {
+                            ui.multiply_opacity(eased);
+                            ui.add_space((1.0 - eased) * ENTRANCE_SLIDE);
+                        }
                         ui.label(
                             egui::RichText::new(format!("{}:", message.author))
                                 .color(message.color)

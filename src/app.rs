@@ -279,7 +279,11 @@ impl App {
             .map(|chat| chat.channel != channel)
             .unwrap_or(true)
         {
-            self.chat = Some(Chat::new(&channel, self.config.animate_emotes));
+            self.chat = Some(Chat::new(
+                &channel,
+                self.config.animate_emotes,
+                self.config.animate_messages,
+            ));
         }
 
         self.stage = Stage::Playing;
@@ -504,7 +508,7 @@ impl App {
         }
 
         if let Some(chat) = self.chat.as_mut() {
-            chat.set_animate(self.config.animate_emotes);
+            chat.set_animation(self.config.animate_emotes, self.config.animate_messages);
             chat.poll(ctx);
         }
 
@@ -798,6 +802,16 @@ impl App {
 
                             if ui
                                 .checkbox(&mut self.config.animate_emotes, "Animate chat emotes")
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+
+                            if ui
+                                .checkbox(
+                                    &mut self.config.animate_messages,
+                                    "Fade in new chat lines",
+                                )
                                 .changed()
                             {
                                 self.dirty = true;
