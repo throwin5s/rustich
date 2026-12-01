@@ -34,11 +34,21 @@ impl Range {
 
     pub fn label(self) -> &'static str {
         match self {
-            Range::Day => "Day",
+            Range::Day => "Today",
             Range::Week => "Week",
             Range::Month => "Month",
             Range::Year => "Year",
             Range::All => "All",
+        }
+    }
+
+    /// What one bar covers, for the scale line above the chart: the bars change
+    /// from hours to days to months between the ranges, so the chart says which.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Range::Day => "per hour",
+            Range::Week | Range::Month => "per day",
+            Range::Year | Range::All => "per month",
         }
     }
 

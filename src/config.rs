@@ -17,6 +17,12 @@ pub struct Config {
     pub animate_emotes: bool,
     pub animate_messages: bool,
     pub recents: Vec<String>,
+    /// The channels a multi view opens, in the order they were picked.
+    pub multi: Vec<String>,
+    /// The channel tabs that come back next time.
+    pub tabs: Vec<String>,
+    /// Where the window was left: `x, y, width, height` in points.
+    pub window: Option<[f32; 4]>,
 }
 
 impl Default for Config {
@@ -24,7 +30,7 @@ impl Default for Config {
         Config {
             channel: String::new(),
             auth: String::new(),
-            quality: Quality::Best,
+            quality: Quality::Auto,
             block_ads: true,
             volume: 80.0,
             muted: false,
@@ -32,6 +38,9 @@ impl Default for Config {
             animate_emotes: true,
             animate_messages: true,
             recents: Vec::new(),
+            multi: Vec::new(),
+            tabs: Vec::new(),
+            window: None,
         }
     }
 }
@@ -93,6 +102,19 @@ impl Config {
                         config.recents.push(name);
                     }
                 }
+                "window" => config.window = parse_window(value),
+                "tabs" if !value.is_empty() => {
+                    let name = value.to_string();
+                    if !config.tabs.contains(&name) {
+                        config.tabs.push(name);
+                    }
+                }
+                "multi" if !value.is_empty() => {
+                    let name = value.to_string();
+                    if !config.multi.contains(&name) && config.multi.len() < 4 {
+                        config.multi.push(name);
+                    }
+                }
                 _ => {}
             }
         }
@@ -126,6 +148,17 @@ impl Config {
         for recent in &self.recents {
             out.push_str(&format!("recent={recent}\n"));
         }
+        for channel in &self.multi {
+            out.push_str(&format!("multi={channel}\n"));
+        }
+        for channel in &self.tabs {
+            out.push_str(&format!("tabs={channel}\n"));
+        }
+        if let Some([x, y, width, height]) = self.window {
+            out.push_str(&format!(
+                "window={x:.0},{y:.0},{width:.0},{height:.0}\n"
+            ));
+        }
 
         let _ = fs::write(dir.join("config.conf"), out);
     }
@@ -135,4 +168,33 @@ impl Config {
         self.recents.insert(0, channel.to_string());
         self.recents.truncate(12);
     }
+
+    /// One channel off the recent list, for the row's own button.
+    pub fn forget(&mut self, channel: &str) {
+        self.recents.retain(|name| name != channel);
+    }
+
+    /// A channel joins the multi view's list, up to four and no repeats.
+    pub fn remember_multi(&mut self, channel: &str) {
+        if self.multi.len() >= 4 || self.multi.iter().any(|name| name == channel) {
+            return;
+        }
+        self.multi.push(channel.to_string());
+    }
+
+    /// One channel off the multi view's list.
+    pub fn forget_multi(&mut self, channel: &str) {
+        self.multi.retain(|name| name != channel);
+    }
+}
+
+/// `x,y,width,height` in points, as the window was left.
+fn parse_window(value: &str) -> Option<[f32; 4]> {
+    let mut parts = value.split(',');
+    let mut next = || parts.next()?.trim().parse::<f32>().ok();
+    let window = [next()?, next()?, next()?, next()?];
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(window)
 }

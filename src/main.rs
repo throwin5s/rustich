@@ -9,6 +9,7 @@ mod awake;
 mod chat;
 mod clock;
 mod fonts;
+mod mem;
 mod stats;
 mod theme;
 mod update;
@@ -22,6 +23,7 @@ use std::io::{Read, Write};
 
 fn main() -> eframe::Result<()> {
     let mut autoplay = None;
+    let mut multi: Option<String> = None;
     let mut probe = None;
     let mut chat = None;
     let mut check = false;
@@ -31,6 +33,7 @@ fn main() -> eframe::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--probe" => probe = args.next(),
+            "--multi" => multi = args.next(),
             "--chat" => chat = args.next(),
             "--check" => check = true,
             "--help" | "-h" => help = true,
@@ -86,19 +89,41 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // The size and place the window was left in, so it does not have to be
+    // dragged back out of the corner every launch.
+    let config = config::Config::load();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(eframe::egui::vec2(1040.0, 660.0))
+        .with_min_inner_size(eframe::egui::vec2(560.0, 420.0))
+        .with_title("Rustich");
+    if let Some([x, y, width, height]) = config.window {
+        viewport = viewport
+            .with_inner_size(eframe::egui::vec2(width.max(560.0), height.max(420.0)))
+            .with_position(eframe::egui::pos2(x.max(0.0), y.max(0.0)));
+    }
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 660.0])
-            .with_min_inner_size([560.0, 420.0])
-            .with_title("Rustich"),
+        viewport,
         ..Default::default()
     };
+
+    let channels: Vec<String> = multi
+        .as_deref()
+        .map(|list| {
+            list.split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     eframe::run_native(
         "Rustich",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, autoplay.clone())))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::App::new(cc, autoplay.clone(), channels.clone())))
+        }),
     )
 }
 
@@ -123,6 +148,7 @@ fn print_help() {
     println!("usage: rustich [channel]          open the player, optionally already watching a channel");
     println!("       rustich --probe <channel>  resolve a channel and show what would be played");
     println!("       rustich --chat <channel>   print a few chat lines and the emotes found");
+    println!("       rustich --multi a,b,c      open several channels in a grid, four at most");
     println!("       rustich --check            ask GitHub for the latest release");
 }
 

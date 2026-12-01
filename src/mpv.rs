@@ -331,6 +331,9 @@ struct RenderState {
     render: *mut sys::mpv_render_context,
     error: Option<String>,
     frames: u64,
+    /// The offscreen picture of one tile of a multi view; empty when the video
+    /// fills the window, which is the case for one channel.
+    target: Option<Target>,
 }
 
 // The pointers are only ever touched from the main thread: `handle` from the
@@ -403,6 +406,7 @@ impl Player {
                 render: std::ptr::null_mut(),
                 error: None,
                 frames: 0,
+                target: None,
             })),
         })
     }
@@ -528,56 +532,235 @@ impl Drop for Player {
     }
 }
 
-fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::PaintCallbackInfo) {
-    if state.handle.is_null() {
-        return;
+/// The offscreen picture of one tile of a multi view: mpv draws into a texture
+/// of the tile's own size, and the picture is copied into the window where the
+/// tile sits. A quarter of the pixels is a quarter of the work, and mpv never
+/// has to know that it shares the window with three other streams.
+struct Target {
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    width: i32,
+    height: i32,
+}
+
+/// Creates the render context once, on the first frame; false when it failed.
+fn ensure_context(state: &mut RenderState) -> bool {
+    if !state.render.is_null() {
+        return true;
+    }
+    if state.error.is_some() {
+        return false;
     }
 
-    if state.render.is_null() {
-        if state.error.is_some() {
-            return;
+    let mut init = sys::mpv_opengl_init_params {
+        get_proc_address: Some(get_proc_address),
+        get_proc_address_ctx: std::ptr::null_mut(),
+    };
+    let api = cstr("opengl");
+    let mut params = [
+        sys::mpv_render_param {
+            type_: sys::MPV_RENDER_PARAM_API_TYPE,
+            data: api.as_ptr() as *mut c_void,
+        },
+        sys::mpv_render_param {
+            type_: sys::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+            data: &mut init as *mut sys::mpv_opengl_init_params as *mut c_void,
+        },
+        sys::mpv_render_param {
+            type_: 0,
+            data: std::ptr::null_mut(),
+        },
+    ];
+
+    let mut render: *mut sys::mpv_render_context = std::ptr::null_mut();
+    let result = unsafe {
+        (state.lib.render_context_create)(&mut render, state.handle, params.as_mut_ptr())
+    };
+    if result < 0 {
+        state.error = Some(error_string(state.lib, result));
+        return false;
+    }
+    state.render = render;
+    true
+}
+
+/// The offscreen target for a tile, rebuilt when the tile changes size.
+fn ensure_target(
+    state: &mut RenderState,
+    gl: &glow::Context,
+    width: i32,
+    height: i32,
+) -> Option<u32> {
+    if let Some(target) = &state.target {
+        if target.width == width && target.height == height {
+            return Some(target.fbo.0.get());
         }
-
-        let mut init = sys::mpv_opengl_init_params {
-            get_proc_address: Some(get_proc_address),
-            get_proc_address_ctx: std::ptr::null_mut(),
-        };
-        let api = cstr("opengl");
-        let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_API_TYPE,
-                data: api.as_ptr() as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-                data: &mut init as *mut sys::mpv_opengl_init_params as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: 0,
-                data: std::ptr::null_mut(),
-            },
-        ];
-
-        let mut render: *mut sys::mpv_render_context = std::ptr::null_mut();
-        let result = unsafe {
-            (state.lib.render_context_create)(&mut render, state.handle, params.as_mut_ptr())
-        };
-        if result < 0 {
-            state.error = Some(error_string(state.lib, result));
-            return;
-        }
-        state.render = render;
     }
 
-    let [width, height] = info.screen_size_px;
-    if width == 0 || height == 0 {
-        return;
-    }
-    let (width, height) = (width as i32, height as i32);
+    release_target(state, gl);
 
     unsafe {
-        // mpv expects standard defaults when it is called.
+        // Whatever egui's painter had bound, so its own drawing is not moved
+        // onto the window or off it by this.
+        let previous = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32;
+
+        let texture = gl.create_texture().ok()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            width,
+            height,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+
+        let Some(fbo) = gl.create_framebuffer().ok() else {
+            gl.delete_texture(texture);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer(previous));
+            return None;
+        };
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer(previous));
+
+        if !complete {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(texture);
+            return None;
+        }
+
+        state.target = Some(Target {
+            fbo,
+            texture,
+            width,
+            height,
+        });
+        Some(fbo.0.get())
+    }
+}
+
+fn release_target(state: &mut RenderState, gl: &glow::Context) {
+    if let Some(target) = state.target.take() {
+        unsafe {
+            gl.delete_framebuffer(target.fbo);
+            gl.delete_texture(target.texture);
+        }
+    }
+}
+
+fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::PaintCallbackInfo) {
+    if state.handle.is_null() || !ensure_context(state) {
+        return;
+    }
+
+    let viewport = info.viewport_in_pixels();
+    if viewport.width_px <= 0 || viewport.height_px <= 0 {
+        return;
+    }
+
+    // One channel fills the window, and mpv draws straight into it as it always
+    // has. A tile of a multi view draws into a texture of its own size instead,
+    // which is then copied into the window where the tile sits.
+    let whole = viewport.width_px == info.screen_size_px[0] as i32
+        && viewport.height_px == info.screen_size_px[1] as i32;
+
+    if whole {
+        draw(state, gl, None, viewport.width_px, viewport.height_px);
+        return;
+    }
+
+    // Wherever egui's painter had been drawing before this callback.
+    let previous = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32 };
+
+    let Some(target) = ensure_target(state, gl, viewport.width_px, viewport.height_px) else {
+        return;
+    };
+
+    unsafe {
+        // The scissor egui set is in window coordinates, where it would clip a
+        // texture that has a corner of its own.
         gl.disable(glow::SCISSOR_TEST);
+        draw(state, gl, Some(target), viewport.width_px, viewport.height_px);
+
+        // The copy reads the tile and writes the window, which are two
+        // different framebuffers: one binding cannot be both ends of it.
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, framebuffer(target));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, framebuffer(previous));
+        gl.enable(glow::SCISSOR_TEST);
+
+        // The tile's picture, into the window at the place egui gave us.
+        gl.blit_framebuffer(
+            0,
+            0,
+            viewport.width_px,
+            viewport.height_px,
+            viewport.left_px,
+            viewport.from_bottom_px,
+            viewport.left_px + viewport.width_px,
+            viewport.from_bottom_px + viewport.height_px,
+            glow::COLOR_BUFFER_BIT,
+            glow::NEAREST,
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer(previous));
+        gl.viewport(
+            0,
+            0,
+            info.screen_size_px[0] as i32,
+            info.screen_size_px[1] as i32,
+        );
+
+    }
+}
+
+/// Draws the current frame into `target` at `width`×`height`; none means the
+/// window, drawn into wherever egui's painter had been drawing.
+fn draw(
+    state: &mut RenderState,
+    gl: &glow::Context,
+    target: Option<u32>,
+    width: i32,
+    height: i32,
+) {
+    unsafe {
+        if let Some(target) = target {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer(target));
+        }
+
+        // mpv expects standard defaults when it is called.
         gl.disable(glow::BLEND);
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
@@ -586,7 +769,7 @@ fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::Paint
         (state.lib.render_context_update)(state.render);
 
         let mut fbo = sys::mpv_opengl_fbo {
-            fbo: 0,
+            fbo: target.unwrap_or(0) as i32,
             w: width,
             h: height,
             internal_format: 0,
@@ -631,6 +814,11 @@ fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::Paint
         gl.color_mask(true, true, true, true);
         gl.viewport(0, 0, width, height);
     }
+}
+
+/// A framebuffer by its GL name; zero is the window.
+fn framebuffer(id: u32) -> Option<glow::NativeFramebuffer> {
+    std::num::NonZeroU32::new(id).map(glow::NativeFramebuffer)
 }
 
 /// The loader mpv uses to resolve OpenGL entry points in the app's context.

@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::clock;
+use crate::theme;
+
 /// Messages kept in memory (the window shows the last `VISIBLE_MESSAGES`).
 const MAX_MESSAGES: usize = 200;
 const VISIBLE_MESSAGES: usize = 80;
@@ -45,6 +48,10 @@ pub struct Part {
 pub struct Message {
     pub author: String,
     pub color: egui::Color32,
+    /// `MOD`, `VIP`, `SUB`, `HOST` — the roles Twitch announced with the line.
+    pub badges: Vec<String>,
+    /// The time of day it arrived, `14:05`.
+    pub at: String,
     text: String,
     native: Vec<(String, String)>,
     parts: Vec<Part>,
@@ -107,12 +114,16 @@ pub struct Chat {
     requested: HashSet<String>,
     emotes_dirty: bool,
     emote_thread: bool,
+    /// Whether the log follows new lines. Reading back through it turns this
+    /// off, so the next message does not pull the panel out from under you.
+    pinned: bool,
 }
 
 enum Update {
     Message {
         author: String,
         color: Option<[u8; 3]>,
+        badges: Vec<String>,
         text: String,
         emotes: Vec<(String, String)>,
     },
@@ -153,6 +164,7 @@ impl Chat {
             requested: HashSet::new(),
             emotes_dirty: false,
             emote_thread: false,
+            pinned: true,
         }
     }
 
@@ -180,12 +192,15 @@ impl Chat {
                 Update::Message {
                     author,
                     color,
+                    badges,
                     text,
                     emotes,
                 } => {
-                    let color = color
-                        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
-                        .unwrap_or_else(|| author_color(&author));
+                    let color = readable(
+                        color
+                            .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+                            .unwrap_or_else(|| author_color(&author)),
+                    );
                     let parts = build_parts(&text, &self.emote_urls, &emotes);
                     // A burst of messages (joining chat, changing channel)
                     // cascades in rather than starting together.
@@ -195,6 +210,8 @@ impl Chat {
                     self.messages.push_back(Message {
                         author,
                         color,
+                        badges,
+                        at: clock::hhmm(),
                         text,
                         native: emotes,
                         parts,
@@ -269,22 +286,30 @@ impl Chat {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("#{}", self.channel))
-                    .strong()
-                    .color(egui::Color32::from_gray(200)),
-            );
-            if !self.status.is_empty() {
+    pub fn ui(&mut self, ui: &mut egui::Ui, close: &mut bool) {
+        egui::Sides::new().show(
+            ui,
+            |ui| {
                 ui.label(
-                    egui::RichText::new(&self.status)
-                        .small()
-                        .color(egui::Color32::from_gray(130)),
+                    egui::RichText::new(format!("#{}", self.channel))
+                        .strong()
+                        .color(egui::Color32::from_gray(220)),
                 );
-            }
-        });
-        ui.separator();
+                if !self.status.is_empty() {
+                    ui.label(egui::RichText::new(&self.status).small().color(theme::FAINT));
+                }
+            },
+            |ui| {
+                if ui
+                    .small_button("Close")
+                    .on_hover_text("C brings the chat back")
+                    .clicked()
+                {
+                    *close = true;
+                }
+            },
+        );
+        ui.add_space(6.0);
 
         let mut needed: Vec<String> = Vec::new();
         let animate = self.animate_messages;
@@ -292,8 +317,9 @@ impl Chat {
         {
             let emotes = &self.emotes;
 
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
+            let area = egui::ScrollArea::vertical()
+                .id_salt("rustich-chat-log")
+                .stick_to_bottom(self.pinned)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
@@ -339,6 +365,12 @@ impl Chat {
                         ui.add_space(height);
                     }
                 });
+
+            // Scrolling away from the bottom stops the log following new lines,
+            // so a line cannot pull the panel out from under what you are
+            // reading; scrolling back down to the end starts that again.
+            let bottom = area.content_size.y - area.inner_rect.height();
+            self.pinned = area.state.unclamped_offset().y >= bottom - 8.0;
         }
 
         for url in needed {
@@ -396,14 +428,26 @@ fn ease_out(progress: f32) -> f32 {
     1.0 - inverse * inverse * inverse
 }
 
-/// One line: the author, then their words, with emotes as pictures.
+/// One line: when it arrived, who said it and what they are in the channel,
+/// then their words, with emotes as pictures.
 fn row(
     ui: &mut egui::Ui,
     emotes: &HashMap<String, Emote>,
     needed: &mut Vec<String>,
     message: &Message,
 ) {
-    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.label(egui::RichText::new(&message.at).small().color(theme::FAINT));
+
+    for badge in &message.badges {
+        ui.label(
+            egui::RichText::new(badge)
+                .small()
+                .strong()
+                .color(theme::ACCENT_LIGHT),
+        );
+    }
+
     ui.label(
         egui::RichText::new(format!("{}:", message.author))
             .color(message.color)
@@ -464,6 +508,48 @@ fn build_parts(
     }
 
     parts
+}
+
+/// The roles Twitch announces in the `badges` tag, as the short caps a line can
+/// carry. Everything else in that tag (predictions, twitchcon, …) says nothing
+/// about who is speaking, so it is dropped.
+fn role_badges(tag: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+
+    for badge in tag.split(',') {
+        let label = match badge.split('/').next().unwrap_or("") {
+            "broadcaster" => "HOST",
+            "moderator" => "MOD",
+            "vip" => "VIP",
+            "subscriber" | "founder" => "SUB",
+            _ => continue,
+        };
+        if !labels.iter().any(|known| known == label) {
+            labels.push(label.to_string());
+        }
+    }
+
+    labels
+}
+
+/// Twitch lets people pick their own name colour, and the darkest of them (deep
+/// blue, dark red) disappear on a panel this dark. Lift the brightness until the
+/// name is worth reading, keeping the hue.
+fn readable(color: egui::Color32) -> egui::Color32 {
+    const FLOOR: f32 = 150.0;
+
+    let luma =
+        0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32;
+    if luma >= FLOOR {
+        return color;
+    }
+
+    let lift = ((FLOOR - luma) / FLOOR * 0.85).clamp(0.0, 1.0);
+    let mix = |value: u8| {
+        let value = value as f32;
+        (value + (255.0 - value) * lift).round() as u8
+    };
+    egui::Color32::from_rgb(mix(color.r()), mix(color.g()), mix(color.b()))
 }
 
 fn author_color(author: &str) -> egui::Color32 {
@@ -578,10 +664,17 @@ fn irc_thread(channel: String, tx: Sender<Update>) {
             .map(|tag| native_emotes(tag, &text))
             .unwrap_or_default();
 
+        let badges = message
+            .tags
+            .get("badges")
+            .map(|tag| role_badges(tag))
+            .unwrap_or_default();
+
         if tx
             .send(Update::Message {
                 author,
                 color,
+                badges,
                 text,
                 emotes,
             })

@@ -5,6 +5,7 @@
 //! the middle of the afternoon. The conversions are Howard Hinnant's
 //! days-from-civil and civil-from-days.
 
+#[cfg(unix)]
 use std::ffi::c_int;
 
 const MONTHS: [&str; 12] = [
@@ -17,39 +18,10 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 pub fn now() -> (i64, i64) {
     #[cfg(unix)]
     {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: c_int,
-            tm_min: c_int,
-            tm_hour: c_int,
-            tm_mday: c_int,
-            tm_mon: c_int,
-            tm_year: c_int,
-            tm_wday: c_int,
-            tm_yday: c_int,
-            tm_isdst: c_int,
-            tm_gmtoff: i64,
-            tm_zone: *const std::ffi::c_char,
-        }
-
-        extern "C" {
-            fn time(seconds: *mut i64) -> i64;
-            fn localtime_r(seconds: *const i64, tm: *mut Tm) -> *mut Tm;
-        }
-
-        let mut seconds: i64 = 0;
-        unsafe { time(&mut seconds) };
-
-        let mut tm: Tm = unsafe { std::mem::zeroed() };
-        let filled = unsafe { localtime_r(&seconds, &mut tm) };
-
-        // A broken localtime is no reason to lose the time: fall back to UTC.
-        if filled.is_null() {
-            return (
-                seconds.div_euclid(86_400),
-                seconds.rem_euclid(86_400) / 3_600,
-            );
-        }
+        let Some(tm) = unix_tm() else {
+            // A broken localtime is no reason to lose the time: fall back to UTC.
+            return utc_hour();
+        };
 
         return (
             days_from_civil(tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64),
@@ -59,31 +31,108 @@ pub fn now() -> (i64, i64) {
 
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct SystemTime {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
-
-        extern "system" {
-            fn GetLocalTime(time: *mut SystemTime);
-        }
-
-        let mut time: SystemTime = unsafe { std::mem::zeroed() };
-        unsafe { GetLocalTime(&mut time) };
-
+        let time = windows_time();
         return (
             days_from_civil(time.year as i64, time.month as i64, time.day as i64),
             time.hour as i64,
         );
     }
+}
 
+/// The hour and the minute of the day, local, for the stamp on a chat line.
+pub fn hour_minute() -> (i64, i64) {
+    #[cfg(unix)]
+    {
+        if let Some(tm) = unix_tm() {
+            return (tm.tm_hour as i64, tm.tm_min as i64);
+        }
+        let (_, hour) = utc_hour();
+        return (hour, 0);
+    }
+
+    #[cfg(windows)]
+    {
+        let time = windows_time();
+        return (time.hour as i64, time.minute as i64);
+    }
+}
+
+/// `14:05`, the way a chat line is stamped.
+pub fn hhmm() -> String {
+    let (hour, minute) = hour_minute();
+    format!("{hour:02}:{minute:02}")
+}
+
+/// The day and hour in UTC, for when the system's own clock cannot be read.
+#[cfg(unix)]
+fn utc_hour() -> (i64, i64) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    (
+        seconds.div_euclid(86_400),
+        seconds.rem_euclid(86_400) / 3_600,
+    )
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct Tm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: i64,
+    tm_zone: *const std::ffi::c_char,
+}
+
+#[cfg(unix)]
+fn unix_tm() -> Option<Tm> {
+    extern "C" {
+        fn time(seconds: *mut i64) -> i64;
+        fn localtime_r(seconds: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+
+    let mut seconds: i64 = 0;
+    unsafe { time(&mut seconds) };
+
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    let filled = unsafe { localtime_r(&seconds, &mut tm) };
+    if filled.is_null() {
+        None
+    } else {
+        Some(tm)
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WindowsTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+fn windows_time() -> WindowsTime {
+    extern "system" {
+        fn GetLocalTime(time: *mut WindowsTime);
+    }
+
+    let mut time: WindowsTime = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut time) };
+    time
 }
 
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

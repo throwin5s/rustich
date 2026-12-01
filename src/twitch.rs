@@ -95,6 +95,15 @@ impl Quality {
         }
     }
 
+    /// The height this preference asks for. Audio only asks for no picture at
+    /// all, which a multi view must not step down into something else.
+    pub fn height(self) -> u32 {
+        match self {
+            Quality::AudioOnly => 0,
+            other => other.target_height().unwrap_or(1080),
+        }
+    }
+
     /// Index of the variant to play for this preference.
     pub fn pick(self, variants: &[Variant]) -> Option<usize> {
         if variants.is_empty() {
