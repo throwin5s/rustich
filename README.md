@@ -137,8 +137,11 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   picking one starts it.
 - Space pauses, `F` toggles fullscreen, `M` mutes, and `C`, `S` or `,` pick the
   right column: the chat, the watch time, the settings. A paused picture dims and
-  shows a play glyph rather than looking like a stream that froze, and clicking
-  the picture pauses it (in a grid it gives that tile the sound instead).
+  shows a play glyph rather than looking like a stream that froze. Only the
+  bar's own *Pause* and *Play* pause it, and Space with them: a click on the
+  picture is a click on the window — bringing it to the front, or landing beside
+  the bar — and a live stream paused by accident comes back minutes behind. In a
+  grid, clicking a picture still gives that tile the sound.
 - The shortcuts stay out of the way while a field has the keyboard, so typing a
   token cannot pause or mute anything.
 - The controls fade out after three seconds of a still pointer and come back the

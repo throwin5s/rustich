@@ -2818,25 +2818,27 @@ impl App {
             ctx.request_repaint();
         }
 
-        // A click on the picture: in a grid it gives that tile the sound, and on
-        // one channel it pauses, which is what a click on a video usually does.
-        for (tile_index, rect) in rects.iter().copied().enumerate() {
-            if tile_index >= tiles {
-                continue;
-            }
-            if root
-                .interact(
-                    rect,
-                    egui::Id::unique(("rustich-picture", index, tile_index)),
-                    egui::Sense::click(),
-                )
-                .clicked()
-            {
-                *action = Some(if tiles > 1 {
-                    Action::Focus(tile_index)
-                } else {
-                    Action::TogglePause
-                });
+        // A click on the picture is not a pause: only the bar's own *Pause* and
+        // *Play* are, and Space with them. A click meant for the window —
+        // bringing it to the front, or landing beside the bar — used to stop the
+        // stream, and a live stream picked up again is minutes behind. In a grid
+        // a click still gives that tile the sound, which is what picking a
+        // picture is for.
+        if tiles > 1 {
+            for (tile_index, rect) in rects.iter().copied().enumerate() {
+                if tile_index >= tiles {
+                    continue;
+                }
+                if root
+                    .interact(
+                        rect,
+                        egui::Id::unique(("rustich-picture", index, tile_index)),
+                        egui::Sense::click(),
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Focus(tile_index));
+                }
             }
         }
 
