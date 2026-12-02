@@ -19,6 +19,9 @@ pub struct Config {
     /// Whether the chat is Chatterino's own window rather than the column this
     /// app draws. Neither is ever on screen at once: they are the same messages.
     pub chatterino: bool,
+    /// Where Chatterino's executable is, when it is not where it installs
+    /// itself: its Windows installer puts nothing on the `PATH`.
+    pub chatterino_path: String,
     /// Whether the tab strip slides away when the pointer leaves it. A strip of
     /// channel names never changes, and a picture that never changes is what
     /// burns into a screen.
@@ -45,6 +48,7 @@ impl Default for Config {
             animate_emotes: true,
             animate_messages: true,
             chatterino: false,
+            chatterino_path: String::new(),
             hide_tabs: true,
             recents: Vec::new(),
             multi: Vec::new(),
@@ -106,6 +110,7 @@ impl Config {
                 "animate_emotes" => config.animate_emotes = value == "1",
                 "animate_messages" => config.animate_messages = value == "1",
                 "chatterino" => config.chatterino = value == "1",
+                "chatterino_path" => config.chatterino_path = value.to_string(),
                 "hide_tabs" => config.hide_tabs = value == "1",
                 "recent" if !value.is_empty() => {
                     let name = value.to_string();
@@ -160,6 +165,12 @@ impl Config {
             "chatterino={}\n",
             if self.chatterino { 1 } else { 0 }
         ));
+        if !self.chatterino_path.trim().is_empty() {
+            out.push_str(&format!(
+                "chatterino_path={}\n",
+                self.chatterino_path.trim()
+            ));
+        }
         out.push_str(&format!(
             "hide_tabs={}\n",
             if self.hide_tabs { 1 } else { 0 }

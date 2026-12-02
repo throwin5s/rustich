@@ -97,6 +97,11 @@ draws its own: six points along each edge and corner. What that cannot bring bac
 is Aero Snap — dragging the window into a screen edge to tile it needs the
 window's own frame, and there is none.
 
+The window is also cleared in the app's own dark, corner to corner, before any
+panel is laid on it. eframe's own clear leaves 70 of 255 alpha free, and a window
+without a frame is composited with that alpha: in fullscreen the bright desktop
+behind it showed through as a bar along the top of the screen.
+
 Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 
 ## Using it
@@ -150,9 +155,11 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   The stream keeps playing while the chat runs in a window of its own — in
   picture-in-picture and fullscreen too — and nothing here joins IRC at all, so
   no memory goes to messages that are shown somewhere else. Chatterino is not
-  bundled: chatterino.com, from where its installers put it on the `PATH` this
-  app looks along, or in `Applications` on macOS. Asking twice for one channel
-  does not open a second window on it.
+  bundled: chatterino.com, and its Windows installer puts nothing on the `PATH`,
+  so the folders an install lands in are looked through, and
+  *Settings · Chat · Path* is there for a copy somewhere else. On macOS its app
+  bundle is found in `Applications` by name. Asking twice for one channel does
+  not open a second window on it.
 - *PiP* (or `P`) puts the video in a 420×236 window without a title bar that
   stays on top of everything, in the bottom right: the strip, the column and the
   badge step aside, and a short bar of its own — pause, mute, expand, stop —
@@ -202,21 +209,22 @@ picture, so no two of them can land on each other or on a tile: `C`, `S` and `,`
 (or the bar's buttons) pick which one is open, and picking the open one closes
 it. The picture is letterboxed beside the column rather than under it.
 
-- Quality `Auto` starts at 720p and then follows two things: the connection and
-  this process's own memory. The proxy measures how fast segments actually
-  download, and the player reads its own resident size, so it steps the variant
-  up only when segments arrive faster than the picture needs *and* the process is
-  below its floor, and it steps down when the connection falls short or the
-  player itself is holding more than its ceiling (700 MB). A variant picked by
-  hand is kept across reloads, and a grid's cap is left behind when the grid
-  becomes one channel.
+- Quality `Auto` starts at 720p and then follows what playback says rather than
+  a guess at the link: a picture that plays for eight seconds without a rebuffer
+  takes the next step up, up to 1080p, and one that stalls on its buffer gives
+  a step back. The proxy's own download rate was that guess, and a handful of
+  small live segments never measured a link's headroom — which is why `Auto` sat
+  on 720p for the whole evening. The process's memory still has a ceiling
+  (700 MB), past which it steps down whatever playback is doing. A variant
+  picked by hand is kept across reloads, and a grid's cap is left behind when
+  the grid becomes one channel.
 - The bar has the same choice while a stream plays: `Auto` at the top of the
   quality selector, with the variant it settled on beside it, and the stream's
   own qualities under it. Picking one of those pins that tab (or that tile) to
   it, and picking `Auto` again hands it back.
-- Settings holds the preferred quality, the ad switch, the chat switches and
-  whether Chatterino is the chat, whether the tab strip hides itself, the volume
-  and an optional Twitch OAuth token. Turbo or subscribed accounts get
+- Settings holds the preferred quality, the ad switch, the chat switches, whether
+  Chatterino is the chat and where it is, whether the tab strip hides itself,
+  the volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
   served far fewer ads server-side; the token just makes Twitch treat you as that
   account. Every row lines up the same way, so the panel reads as a list rather
   than as four different layouts stacked on top of each other.

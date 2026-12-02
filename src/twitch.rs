@@ -25,7 +25,8 @@ pub struct Variant {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Quality {
-    /// Starts at 720p and lets the player step up or down as throughput allows.
+    /// Starts at 720p and steps up or down by what playback says: a rebuffer
+    /// is the picture that could not keep up.
     Auto,
     Best,
     P1080,

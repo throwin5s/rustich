@@ -115,10 +115,21 @@ const CHROME_IDLE: Duration = Duration::from_secs(3);
 const CHROME_FADE: f32 = 0.18;
 /// How long a tab switch takes to fade its picture in, in seconds.
 const SWITCH_FADE: f32 = 0.16;
-/// What Auto keeps in mind: past this much memory this process steps down
-/// whatever the connection is doing, and below the floor it may step up.
+/// Past this much memory Auto steps down whatever playback is doing: a decoder
+/// holding half the machine is not what a stream needs.
 const AUTO_MEMORY_CEILING: u64 = 700 * 1024 * 1024;
-const AUTO_MEMORY_FLOOR: u64 = 400 * 1024 * 1024;
+/// How long a picture plays without a rebuffer before Auto takes the next step
+/// up. A step reopens the player, which is a second of black, so this is not a
+/// frame's worth.
+const AUTO_GRACE: Duration = Duration::from_secs(8);
+/// How long Auto waits after a step before it considers another one, so a
+/// marginal connection settles on one quality instead of walking up and down.
+const AUTO_SETTLE: Duration = Duration::from_secs(6);
+/// How recently a picture has to have stalled for Auto to count it as one.
+const AUTO_STALL: Duration = Duration::from_secs(15);
+/// The furthest up Auto goes. Above this Twitch is a handful of channels, and a
+/// picture gains nothing from one that is not on a 4K screen.
+const AUTO_HEIGHT: u32 = 1080;
 
 /// How many channels a grid holds: each one is a decoder of its own.
 const MAX_TILES: usize = 4;
@@ -141,6 +152,10 @@ struct Tile {
     loaded: bool,
     paused: bool,
     buffering: bool,
+    /// mpv has run out of data and is waiting on the network, which is what
+    /// Auto steps down by. It is not the same as `buffering`, which also holds
+    /// the idle core of a paused picture.
+    stalled: bool,
     /// The stream is over: an offline channel, or a broadcast that ended.
     ended: bool,
     position: Option<f64>,
@@ -181,6 +196,7 @@ impl Tile {
             loaded: false,
             paused: false,
             buffering: true,
+            stalled: false,
             ended: false,
             position: None,
             // mpv starts with its audio track on; the first `set_audio` is what
@@ -338,7 +354,14 @@ pub struct App {
     debug: bool,
     frames: u64,
     poll_at: Instant,
+    /// When Auto last looked, so it considers a step at most every few seconds.
     auto_at: Instant,
+    /// When the variant on screen last changed, so a step up needs a while of
+    /// smooth playing behind it rather than one lucky second.
+    auto_since: Instant,
+    /// When the picture last stalled on its buffer, which is Auto's reason to
+    /// step down.
+    stall_at: Option<Instant>,
     last_painted: u64,
     view: View,
     panel: Panel,
@@ -470,6 +493,8 @@ impl App {
             frames: 0,
             poll_at: Instant::now(),
             auto_at: Instant::now(),
+            auto_since: Instant::now(),
+            stall_at: None,
             last_painted: 0,
         };
 
@@ -617,6 +642,7 @@ impl App {
         self.sync_sound();
         self.trim_warm();
         self.auto_at = Instant::now();
+        self.auto_since = Instant::now();
         self.watch_at = Instant::now();
         self.chrome = 1.0;
     }
@@ -956,7 +982,7 @@ impl App {
             return;
         }
 
-        match chatterino::open(&channel) {
+        match chatterino::open(&channel, &self.config.chatterino_path) {
             Ok(()) => {
                 self.chatterino_for = Some(channel.clone());
                 self.message(format!("{channel} is open in Chatterino"));
@@ -1046,17 +1072,24 @@ impl App {
         }
     }
 
-    /// Auto quality: follow what the stream is actually delivering. The proxy
-    /// measures its own throughput, so a connection that cannot keep up steps
-    /// the variant down, and one with room to spare steps it back up.
+    /// Auto quality: what playback says, not a guess at the link.
+    ///
+    /// The guess was the bug. Throughput measured from a handful of segment
+    /// fetches reads low on a live stream — the segments are small and they
+    /// arrive as fast as the link lets them, not in the shape a big download
+    /// has — so the "three times the bitrate" a step up needed never came, and
+    /// Auto sat on the 720p it starts at for the whole evening. A picture that
+    /// plays without a rebuffer for a few seconds now takes the next step up,
+    /// and one that stalls gives it back, which is the same signal the person
+    /// watching is going by.
     ///
     /// Only a tab that plays one channel does this, and only when the user has
     /// not picked a variant by hand.
     fn adapt_quality(&mut self) {
-        if self.config.quality != Quality::Auto || self.auto_at.elapsed() < Duration::from_secs(10)
-        {
+        if self.config.quality != Quality::Auto || self.auto_at.elapsed() < AUTO_SETTLE {
             return;
         }
+        self.auto_at = Instant::now();
 
         let Some(index) = self.active else {
             return;
@@ -1076,41 +1109,38 @@ impl App {
                 return;
             }
 
-            let bitrate = tile
-                .variants
-                .get(tile.index)
-                .map(|variant| variant.bandwidth)
-                .unwrap_or(0);
-            let speed = tile.proxy.speed_bps();
-            if bitrate == 0 || speed <= 0.0 {
-                return;
-            }
-
-            // Two reasons to step down: the connection cannot keep up, or this
-            // process is holding more memory than Auto is willing to spend on
-            // one picture. Stepping up needs both to be comfortable.
-            let memory = crate::mem::resident();
-            let short = speed < bitrate as f64 * 1.3;
-            let heavy = memory > AUTO_MEMORY_CEILING;
-            let room = memory == 0 || memory < AUTO_MEMORY_FLOOR;
-
             let current = tile.index;
-            if short || heavy {
-                step_variant(&tile.variants, current, 1).filter(|index| {
-                    tile.variants[*index]
-                        .height
-                        .unwrap_or(0)
-                        .lt(&tile.variants[current].height.unwrap_or(0))
-                })
-            } else if speed > bitrate as f64 * 3.0 && room {
+            let height = |index: usize| {
+                tile.variants
+                    .get(index)
+                    .and_then(|variant| variant.height)
+                    .unwrap_or(0)
+            };
+
+            let stalled = self
+                .stall_at
+                .map(|at| at.elapsed() < AUTO_STALL)
+                .unwrap_or(false);
+            let heavy = crate::mem::resident() > AUTO_MEMORY_CEILING;
+
+            if stalled || heavy {
+                // A rebuffer is the picture that could not keep up: one step
+                // down, not a drop to the worst there is.
+                step_variant(&tile.variants, current, 1)
+                    .filter(|index| height(*index) < height(current))
+            } else if self.auto_since.elapsed() >= AUTO_GRACE && height(current) < AUTO_HEIGHT {
                 step_variant(&tile.variants, current, -1)
+                    .filter(|index| height(*index) > height(current))
             } else {
                 None
             }
         };
 
-        self.auto_at = Instant::now();
         if let Some(variant) = next {
+            // One stall is one step down: the next one has to happen before
+            // Auto takes another.
+            self.stall_at = None;
+            self.auto_since = Instant::now();
             self.restart(index, 0, Some(variant), false);
         }
     }
@@ -1314,9 +1344,21 @@ impl App {
             for tab in self.tabs.iter_mut() {
                 for tile in tab.tiles.iter_mut() {
                     tile.paused = tile.player.flag("pause").unwrap_or(tile.paused);
-                    tile.buffering = tile.player.flag("paused-for-cache").unwrap_or(false)
+                    tile.stalled = tile.player.flag("paused-for-cache").unwrap_or(false);
+                    tile.buffering = tile.stalled
                         || tile.player.flag("core-idle").unwrap_or(false);
                     tile.ended = tile.player.flag("eof-reached").unwrap_or(false);
+                }
+            }
+
+            // A rebuffer on the picture that is showing, and only while it is
+            // playing: a paused picture fetches nothing, so it is not the
+            // buffer's fault.
+            if let Some(tab) = self.active.and_then(|index| self.tabs.get(index)) {
+                if let Some(tile) = tab.tiles.get(tab.focus) {
+                    if tile.stalled && !tile.paused {
+                        self.stall_at = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -1375,7 +1417,7 @@ impl App {
                             (rect.width().round() as i32, rect.height().round() as i32)
                         });
                         eprintln!(
-                            "[rustich] window={window:?} memory={} tabs={} active={} tiles={} watch={}ms frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} render_error={:?}",
+                            "[rustich] window={window:?} memory={} tabs={} active={} tiles={} watch={}ms frames={} size={:?}x{:?} time={:?} idle={:?} buffering={:?} loaded={} variant={} speed={} render_error={:?}",
                             crate::mem::text(crate::mem::resident()),
                             self.tabs.len(),
                             active,
@@ -1392,6 +1434,7 @@ impl App {
                                 .get(tile.index)
                                 .map(|v| v.label.clone())
                                 .unwrap_or_default(),
+                            tile.proxy.speed_bps() as u64,
                             tile.player.render_error(),
                         );
                     }
@@ -1821,6 +1864,23 @@ impl App {
                     {
                         self.dirty = true;
                         *action = Some(Action::Chatterino);
+                    }
+                });
+
+                theme::setting(ui, "Path", |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.chatterino_path)
+                                .hint_text("chatterino.exe, if it is elsewhere")
+                                .desired_width(180.0),
+                        )
+                        .on_hover_text(
+                            "Its installer puts nothing on the PATH; leave this empty \
+                             unless it was installed somewhere else",
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
                     }
                 });
 
@@ -3311,6 +3371,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// The window is cleared in this app's own dark, corner to corner, before
+    /// anything is laid on it. eframe's clear leaves 70 of 255 alpha free, and a
+    /// borderless window in fullscreen is composited with that alpha: the bright
+    /// desktop behind it shows through as a bar along the top of the screen.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BACKGROUND.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.stats.save();
         self.config.save();
@@ -3327,6 +3395,15 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut action: Option<Action> = None;
+
+        // The whole window is the app's dark before a panel paints anything:
+        // a band along the top that no panel covers, after a fullscreen switch
+        // or a resize, would otherwise be whatever the surface was left with.
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            egui::CornerRadius::ZERO,
+            theme::BACKGROUND,
+        );
 
         if !self.pip {
             self.ui_strip(ui.ctx(), &mut action);

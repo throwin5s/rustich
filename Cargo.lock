@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "rustich"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "eframe",
  "egui_glow",
