@@ -92,14 +92,21 @@ fn main() -> eframe::Result<()> {
     // The size and place the window was left in, so it does not have to be
     // dragged back out of the corner every launch.
     let config = config::Config::load();
+    // No title bar: the tab strip is the window's handle now, which is what the
+    // app looks like rather than the platform's chrome sitting on top of it.
+    // The strip carries the window's own menu (minimize, maximize, close).
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(eframe::egui::vec2(1040.0, 660.0))
         .with_min_inner_size(eframe::egui::vec2(560.0, 420.0))
+        .with_decorations(false)
         .with_title("Rustich");
     if let Some([x, y, width, height]) = config.window {
+        // The size is the content's and the place is the window's, and a
+        // position may be negative on a monitor left of or above the main one:
+        // clamping it to zero would move the window back on every launch.
         viewport = viewport
             .with_inner_size(eframe::egui::vec2(width.max(560.0), height.max(420.0)))
-            .with_position(eframe::egui::pos2(x.max(0.0), y.max(0.0)));
+            .with_position(eframe::egui::pos2(x, y));
     }
 
     let options = eframe::NativeOptions {

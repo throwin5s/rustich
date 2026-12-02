@@ -24,17 +24,18 @@ const VISIBLE_MESSAGES: usize = 80;
 const MAX_TEXTURES: usize = 400;
 const EMOTE_HEIGHT: f32 = 26.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
-/// How long a new line takes to be pushed into place, in seconds.
-const ENTRANCE: f32 = 0.20;
-/// How far below its slot a new line is drawn before it settles, in pixels:
-/// roughly one row, so it reads as pushed up from the bottom.
-const ENTRANCE_RISE: f32 = 15.0;
-/// A couple of pixels from the right, so the push has a direction.
-const ENTRANCE_SLIDE: f32 = 4.0;
-/// Messages that arrive together (joining chat, switching channel) cascade in
-/// instead of all starting at once.
+/// How long a new line takes to fade in, in seconds.
+const ENTRANCE: f32 = 0.18;
+/// How many of the newest lines fade at all. In a chat that runs at twenty
+/// lines a second, animating everything that arrived in the last fifth of a
+/// second is a screenful of moving text; only the bottom of it moves.
+const ENTRANCE_LINES: usize = 8;
+/// Messages that arrive together (joining chat, switching channel) start a
+/// little apart instead of all at once — but never a fifth of a second apart,
+/// or a burst would still be arriving when the next one lands.
 const ENTRANCE_STAGGER_MS: u64 = 18;
 const ENTRANCE_STAGGER_MAX: u32 = 12;
+const ENTRANCE_STAGGER_CAP: u64 = 120;
 /// Emotes that keep their frames; the rest fall back to the first one.
 const MAX_ANIMATED: usize = 60;
 /// Frames kept per emote, which bounds both memory and decode time.
@@ -204,7 +205,8 @@ impl Chat {
                     let parts = build_parts(&text, &self.emote_urls, &emotes);
                     // A burst of messages (joining chat, changing channel)
                     // cascades in rather than starting together.
-                    let stagger = ENTRANCE_STAGGER_MS * queued.min(ENTRANCE_STAGGER_MAX) as u64;
+                    let stagger = (ENTRANCE_STAGGER_MS * queued.min(ENTRANCE_STAGGER_MAX) as u64)
+                        .min(ENTRANCE_STAGGER_CAP);
                     queued += 1;
                     let arrived = Instant::now() + Duration::from_millis(stagger);
                     self.messages.push_back(Message {
@@ -323,9 +325,17 @@ impl Chat {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
+                    // Only the newest few fade. A busy chat is twenty lines a
+                    // second, and a screenful of lines each sliding up into
+                    // place is what made it feel like it was stuttering.
+                    let fading = self.messages.len().saturating_sub(ENTRANCE_LINES);
 
-                    for message in self.messages.iter().skip(start) {
-                        let progress = if animate { message.entrance() } else { 1.0 };
+                    for (offset, message) in self.messages.iter().skip(start).enumerate() {
+                        let progress = if animate && start + offset >= fading {
+                            message.entrance()
+                        } else {
+                            1.0
+                        };
 
                         if progress >= 1.0 {
                             ui.horizontal_wrapped(|ui| {
@@ -334,35 +344,17 @@ impl Chat {
                             continue;
                         }
 
-                        // Pushed up into place: the line is drawn below its
-                        // slot while fading, and the slot is reserved straight
-                        // away, so the lines above it move once instead of
-                        // jittering with every frame of the animation.
+                        // A fade in place: the line takes its room straight
+                        // away and only its opacity moves, so nothing above it
+                        // shifts and nothing has to be laid out twice.
                         ui.ctx().request_repaint();
 
-                        let eased = ease_out(progress);
-                        let width = ui.available_width();
-                        let top_left = ui.cursor().min;
-                        let offset = egui::vec2(
-                            (1.0 - eased) * ENTRANCE_SLIDE,
-                            (1.0 - eased) * ENTRANCE_RISE,
-                        );
-
-                        let height = {
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                                    top_left + offset,
-                                    egui::vec2(width, 400.0),
-                                )),
-                            );
-                            child.multiply_opacity(eased);
-                            child.horizontal_wrapped(|ui| {
-                                row(ui, emotes, &mut needed, message);
-                            });
-                            child.min_rect().height()
-                        };
-
-                        ui.add_space(height);
+                        let before = ui.opacity();
+                        ui.set_opacity(before * ease_out(progress));
+                        ui.horizontal_wrapped(|ui| {
+                            row(ui, emotes, &mut needed, message);
+                        });
+                        ui.set_opacity(before);
                     }
                 });
 

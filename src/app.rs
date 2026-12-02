@@ -97,6 +97,13 @@ const CHAT_WIDTH: f32 = 320.0;
 const PANEL_WIDTH: f32 = 380.0;
 /// The tab strip's height.
 const TAB_HEIGHT: f32 = 40.0;
+/// How far from the top edge the pointer has to be for the strip to come back.
+const STRIP_REACH: f32 = 56.0;
+/// How far the strip slides in from above, in points.
+const STRIP_SLIDE: f32 = 52.0;
+/// How long the strip stays down after a tab is picked, so picking one says
+/// where you are even when the pointer is nowhere near the top.
+const STRIP_HOLD: Duration = Duration::from_millis(1200);
 /// How long a message stays under the strip.
 const MESSAGE_FOR: Duration = Duration::from_secs(8);
 /// How long the controls stay up after the last pointer move.
@@ -357,6 +364,23 @@ pub struct App {
     /// what glides to the tab that is showing.
     glide_x: f32,
     glide_w: f32,
+    /// How visible the strip is, 0 to 1. It slides down when the pointer
+    /// reaches the top of the window and away again when it leaves, because a
+    /// strip of channel names is the one thing here that never changes, and
+    /// never changing is what burns into a screen.
+    strip: f32,
+    /// When the strip was last asked for, so a picked tab can show it for a
+    /// moment without a pointer anywhere near the top.
+    strip_at: Instant,
+    /// Where the strip was drawn last frame: resting the pointer on it keeps it
+    /// there.
+    strip_rect: Option<egui::Rect>,
+    /// The tab to scroll into sight in the strip, set when one is picked.
+    scroll_strip: Option<usize>,
+    /// Players being let go, dropped at the start of the next frame rather than
+    /// in the middle of this one: a paint callback already queued for the
+    /// picture must not draw into a player that has been destroyed.
+    retired: Vec<Tile>,
 }
 
 impl App {
@@ -403,6 +427,13 @@ impl App {
             switch_at: Instant::now(),
             glide_x: 0.0,
             glide_w: 0.0,
+            // The strip is there at launch, so the tabs are found without
+            // hunting for the top edge.
+            strip: 1.0,
+            strip_at: Instant::now(),
+            strip_rect: None,
+            scroll_strip: None,
+            retired: Vec::new(),
             config,
             channel_input,
             multi_input: String::new(),
@@ -558,6 +589,11 @@ impl App {
         self.active = Some(index);
         self.tabs[index].used = Instant::now();
         self.switch_at = Instant::now();
+        // A picked tab says where it is: the strip comes down for a moment and
+        // scrolls the tab into sight, even if the pointer is nowhere near the
+        // top of the window.
+        self.strip_at = Instant::now();
+        self.scroll_strip = Some(index);
 
         if !self.tabs[index].warm() && !self.tabs[index].loading() {
             self.start_tab(index);
@@ -593,7 +629,8 @@ impl App {
             self.resolving = Some((looking, receiver));
         }
 
-        self.tabs.remove(index);
+        let mut removed = self.tabs.remove(index);
+        self.retired.append(&mut removed.tiles);
 
         self.active = match self.active {
             Some(active) if active > index => Some(active - 1),
@@ -818,10 +855,13 @@ impl App {
             for tile in &tab.tiles {
                 tile.player.stop();
             }
-            tab.tiles.clear();
+            // A stopped tab is stopped, not broken: the reason a stream could
+            // not be opened is not what this tab is about any more.
+            tab.error = None;
             tab.focus = 0;
             tab.queue.clear();
             tab.pending = None;
+            self.retired.append(&mut tab.tiles);
         }
         self.sync_sound();
     }
@@ -878,6 +918,7 @@ impl App {
     /// of Auto quality is not pinned.
     fn restart(&mut self, tab_index: usize, tile_index: usize, variant: Option<usize>, pin: bool) {
         let mut note = None;
+        let mut dropped: Vec<Tile> = Vec::new();
 
         if let Some(tab) = self.tabs.get_mut(tab_index) {
             let Some(tile) = tab.tiles.get(tile_index) else {
@@ -899,11 +940,13 @@ impl App {
             match Tile::open(channel.clone(), variants, index, self.config.block_ads) {
                 Ok(mut fresh) => {
                     fresh.pinned = if pin { Some(index) } else { pinned };
-                    tab.tiles[tile_index] = fresh;
+                    dropped.push(std::mem::replace(&mut tab.tiles[tile_index], fresh));
                 }
                 Err(err) => note = Some(format!("{channel}: {err}")),
             }
         }
+
+        self.retired.append(&mut dropped);
 
         if let Some(note) = note {
             self.message(note);
@@ -917,11 +960,16 @@ impl App {
         if self.pip || self.fullscreen {
             return;
         }
-        let Some(rect) = ctx.input(|i| i.viewport().outer_rect) else {
+        let info = ctx.input(|i| i.viewport().clone());
+        // The size is the content's and the place is the window's: they are not
+        // the same rectangle, and saving one while restoring the other grows
+        // the window by a title bar on every launch.
+        let Some(inner) = info.inner_rect else {
             return;
         };
+        let position = info.outer_rect.map(|rect| rect.min).unwrap_or(inner.min);
 
-        let geometry = [rect.min.x, rect.min.y, rect.width(), rect.height()];
+        let geometry = [position.x, position.y, inner.width(), inner.height()];
         let moved = self.config.window.map_or(true, |old| {
             (old[0] - geometry[0]).abs() > 1.0
                 || (old[1] - geometry[1]).abs() > 1.0
@@ -1005,6 +1053,12 @@ impl App {
 
     /// Loading, playback state mirroring and the occasional config write.
     fn tick(&mut self, ctx: &egui::Context) {
+        // The players of a tab that was stopped or closed, and of a tile that
+        // was reloaded, are let go here: the frame that was on screen when they
+        // were asked for has been painted by now, so nothing is still holding a
+        // paint callback for them.
+        self.retired.clear();
+
         self.remember_window(ctx);
 
         if let Some(channel) = self.autoplay.take() {
@@ -1170,7 +1224,8 @@ impl App {
 
                 if let Some(tab) = self.tabs.get_mut(tab_index) {
                     if tile_index < tab.tiles.len() {
-                        tab.tiles.remove(tile_index);
+                        let gone = tab.tiles.remove(tile_index);
+                        self.retired.push(gone);
                     }
                     if tab.focus == tile_index {
                         tab.focus = tile_index.saturating_sub(1);
@@ -1379,7 +1434,8 @@ impl App {
                         .unwrap_or(egui::vec2(1040.0, 660.0));
                     self.window_before_pip = Some((size, info.outer_rect.map(|rect| rect.min)));
 
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    // The window has no title bar at all now, so there is
+                    // nothing to take away for picture-in-picture.
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,
                     ));
@@ -1387,7 +1443,6 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PIP_SIZE));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pip_corner(&info)));
                 } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::Normal,
                     ));
@@ -1489,7 +1544,8 @@ impl App {
 
                 if let Some(tab) = self.tabs.get_mut(index) {
                     if tile < tab.tiles.len() && tab.tiles.len() > 1 {
-                        tab.tiles.remove(tile);
+                        let gone = tab.tiles.remove(tile);
+                        self.retired.push(gone);
                         // The sound goes to the neighbour, not to whatever
                         // slides into the slot.
                         if tab.focus == tile {
@@ -1661,6 +1717,25 @@ impl App {
                 });
             });
 
+        theme::section(ui, "WINDOW");
+        egui::Grid::new("rustich-settings-window")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                theme::setting(ui, "Tabs", |ui| {
+                    if ui
+                        .checkbox(&mut self.config.hide_tabs, "Hide when the pointer is away")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "The strip comes back when the pointer reaches the top of the window",
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                });
+            });
+
         theme::section(ui, "CHAT");
         egui::Grid::new("rustich-settings-chat")
             .num_columns(2)
@@ -1766,89 +1841,204 @@ impl App {
 
     /// The tab strip, the plus, and the line under them. It is above everything,
     /// on the home screen too, the way a browser has it.
-    fn ui_strip(&mut self, root: &mut egui::Ui, action: &mut Option<Action>) {
+    fn ui_strip(&mut self, ctx: &egui::Context, action: &mut Option<Action>) {
         let message = self
             .message
             .as_ref()
             .filter(|_| self.message_at.elapsed() < MESSAGE_FOR)
             .cloned();
 
-        egui::Panel::top("rustich-tabs")
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::BACKGROUND)
-                    .inner_margin(egui::Margin::symmetric(8, 5)),
-            )
-            .show(root, |ui| {
-                let mut showing: Option<egui::Rect> = None;
+        // The strip floats over the picture instead of taking a row of its own,
+        // and slides away when the pointer is elsewhere: a strip of channel
+        // names is the one thing here that never changes, and a picture that
+        // never changes is what burns into a screen.
+        let content = ctx.content_rect();
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let near_top = pointer
+            .map(|pos| pos.y <= content.top() + STRIP_REACH)
+            .unwrap_or(false);
+        let holding = pointer
+            .map(|pos| {
+                self.strip_rect
+                    .is_some_and(|rect| rect.expand(8.0).contains(pos))
+            })
+            .unwrap_or(false);
+        let recently = self.strip_at.elapsed() < STRIP_HOLD;
 
-                ui.horizontal(|ui| {
-                    let room = (ui.available_width() - 40.0).max(80.0);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("rustich-tab-scroll")
-                        .max_width(room)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for index in 0..self.tabs.len() {
-                                    if let Some(rect) = self.tab_button(ui, index, action) {
-                                        showing = Some(rect);
-                                    }
+        let target = if !self.config.hide_tabs
+            || near_top
+            || holding
+            || recently
+            || self.add_open
+            || message.is_some()
+        {
+            1.0
+        } else {
+            0.0
+        };
+
+        let step = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1) / CHROME_FADE;
+        self.strip = if self.strip < target {
+            (self.strip + step).min(target)
+        } else {
+            (self.strip - step).max(target)
+        };
+        if self.strip != target {
+            ctx.request_repaint();
+        } else if recently {
+            // Nothing else will ask for a frame once the moment is over, and
+            // that frame is what puts the strip away again.
+            ctx.request_repaint_after(STRIP_HOLD.saturating_sub(self.strip_at.elapsed()));
+        }
+
+        if self.strip <= 0.001 {
+            self.strip_rect = None;
+            self.ui_add(ctx, action);
+            return;
+        }
+
+        let slide = (1.0 - self.strip) * STRIP_SLIDE;
+
+        egui::Area::new(egui::Id::unique("rustich-strip"))
+            .fixed_pos(egui::pos2(content.left(), content.top() - slide))
+            .order(egui::Order::Foreground)
+            .interactable(self.strip > 0.4)
+            .show(ctx, |ui| {
+                ui.set_width(content.width());
+                ui.multiply_opacity(self.strip);
+
+                let panel = egui::Frame::NONE
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        let mut showing: Option<egui::Rect> = None;
+
+                        ui.horizontal(|ui| {
+                            let room = (ui.available_width() - 74.0).max(80.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("rustich-tab-scroll")
+                                .max_width(room)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for index in 0..self.tabs.len() {
+                                            if let Some(rect) =
+                                                self.tab_button(ui, index, action)
+                                            {
+                                                showing = Some(rect);
+                                            }
+                                        }
+                                    });
+                                });
+
+                            let plus = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("+").size(16.0).color(theme::MUTED),
+                                )
+                                .frame(false),
+                            );
+                            if plus.on_hover_text("open a channel as a tab").clicked() {
+                                *action = Some(Action::Add);
+                            }
+
+                            // The empty part of the strip is what moves the
+                            // window now that there is no title bar to grab. A
+                            // double click makes it big, the way a title bar did.
+                            let grab = ui.allocate_response(
+                                egui::vec2((ui.available_width() - 30.0).max(4.0), 24.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if grab.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            if grab.double_clicked() {
+                                let maximized = ui
+                                    .ctx()
+                                    .input(|i| i.viewport().maximized)
+                                    .unwrap_or(false);
+                                ui.ctx().send_viewport_cmd(
+                                    egui::ViewportCommand::Maximized(!maximized),
+                                );
+                            } else if grab.drag_started() {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+
+                            // Minimize, maximize and close live here now that
+                            // the title bar's own buttons are gone: a window
+                            // with no way to close it is not a window.
+                            ui.menu_button("⋯", |ui| {
+                                if ui.button("Minimize").clicked() {
+                                    ui.ctx().send_viewport_cmd(
+                                        egui::ViewportCommand::Minimized(true),
+                                    );
+                                    ui.close();
+                                }
+                                let maximized = ui
+                                    .ctx()
+                                    .input(|i| i.viewport().maximized)
+                                    .unwrap_or(false);
+                                if ui
+                                    .button(if maximized { "Restore" } else { "Maximize" })
+                                    .clicked()
+                                {
+                                    ui.ctx().send_viewport_cmd(
+                                        egui::ViewportCommand::Maximized(!maximized),
+                                    );
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Close the window").clicked() {
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                    ui.close();
                                 }
                             });
                         });
 
-                    let plus = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new("+").size(16.0).color(theme::MUTED),
-                        )
-                        .frame(false),
-                    );
-                    if plus.on_hover_text("open a channel as a tab").clicked() {
-                        *action = Some(Action::Add);
-                    }
-                });
+                        // The accent line under the tab that is showing glides
+                        // to whichever one is picked. One lerp a frame, and a
+                        // repaint is only asked for while it is still moving.
+                        if let Some(target) = showing {
+                            if self.glide_w <= 0.0 {
+                                self.glide_x = target.left();
+                                self.glide_w = target.width();
+                            }
+                            let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.05);
+                            let approach = (dt * 18.0).min(1.0);
+                            self.glide_x += (target.left() - self.glide_x) * approach;
+                            self.glide_w += (target.width() - self.glide_w) * approach;
 
-                // The accent line under the tab that is showing glides to
-                // whichever one is picked. One lerp a frame, and a repaint is
-                // only asked for while it is still moving.
-                if let Some(target) = showing {
-                    if self.glide_w <= 0.0 {
-                        self.glide_x = target.left();
-                        self.glide_w = target.width();
-                    }
-                    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.05);
-                    let approach = (dt * 18.0).min(1.0);
-                    self.glide_x += (target.left() - self.glide_x) * approach;
-                    self.glide_w += (target.width() - self.glide_w) * approach;
+                            if (target.left() - self.glide_x).abs() > 0.5
+                                || (target.width() - self.glide_w).abs() > 0.5
+                            {
+                                ui.ctx().request_repaint();
+                            }
 
-                    if (target.left() - self.glide_x).abs() > 0.5
-                        || (target.width() - self.glide_w).abs() > 0.5
-                    {
-                        ui.ctx().request_repaint();
-                    }
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(self.glide_x, target.bottom() + 1.0),
+                                    egui::vec2(self.glide_w.max(8.0), 2.0),
+                                ),
+                                egui::CornerRadius::same(1),
+                                theme::ACCENT,
+                            );
+                        }
 
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(self.glide_x, target.bottom() + 1.0),
-                            egui::vec2(self.glide_w.max(8.0), 2.0),
-                        ),
-                        egui::CornerRadius::same(1),
-                        theme::ACCENT,
-                    );
-                }
-
-                if let Some(message) = message {
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(egui::RichText::new("·").color(theme::WARN));
-                        ui.label(egui::RichText::new(message).small().color(theme::MUTED));
+                        if let Some(message) = message {
+                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(egui::RichText::new("·").color(theme::WARN));
+                                ui.label(
+                                    egui::RichText::new(message).small().color(theme::MUTED),
+                                );
+                            });
+                        }
                     });
-                }
+
+                self.strip_rect = Some(panel.response.rect);
             });
 
-        self.ui_add(root.ctx(), action);
+        self.ui_add(ctx, action);
     }
 
     /// One tab: a dot for what it is doing, its name, and a way to close it.
@@ -1917,6 +2107,12 @@ impl App {
                 });
             });
 
+        // A tab picked with Ctrl+Tab may sit past the end of the strip.
+        if selected && self.scroll_strip == Some(index) {
+            inner.response.scroll_to_me(Some(egui::Align::Center));
+            self.scroll_strip = None;
+        }
+
         let rect = inner.response.rect;
 
         if pick {
@@ -1950,8 +2146,10 @@ impl App {
         let mut open = false;
         let mut add = false;
 
+        // Under the strip, wherever it happens to be: it floats now.
+        let top = self.strip_rect.map_or(TAB_HEIGHT, |rect| rect.bottom());
         egui::Area::new(egui::Id::unique("rustich-add"))
-            .fixed_pos(egui::pos2(8.0, TAB_HEIGHT))
+            .fixed_pos(egui::pos2(8.0, top))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme::card().show(ui, |ui| {
@@ -2011,7 +2209,10 @@ impl App {
                     .id_salt("rustich-home")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(24.0);
+                        // The strip floats over the top of the window, so the
+                        // heading steps down while it is there rather than
+                        // sitting behind it.
+                        ui.add_space(24.0 + TAB_HEIGHT * self.strip);
 
                         // A wide window puts the settings beside the channel
                         // list instead of leaving the sides of the screen empty.
@@ -2746,11 +2947,10 @@ impl App {
         action: &mut Option<Action>,
     ) {
         let channel = self.tabs[index].focused().map(|channel| channel.to_string());
+        // The chat names its own channel under this, so the heading is what
+        // the column is rather than the channel a second time.
         let heading = match self.panel {
-            Panel::Chat => channel
-                .as_ref()
-                .map(|channel| format!("#{channel}"))
-                .unwrap_or_default(),
+            Panel::Chat => "Chat".to_string(),
             Panel::Stats => "Watch time".to_string(),
             Panel::Settings => "Settings".to_string(),
             Panel::None => return,
@@ -2765,6 +2965,10 @@ impl App {
             .show_separator_line(false)
             .frame(theme::chat_column())
             .show(root, |ui| {
+                // Under the strip while it is down: the column runs the height
+                // of the window and the strip floats over its top.
+                ui.add_space(TAB_HEIGHT * self.strip);
+
                 egui::Sides::new().show(
                     ui,
                     |ui| {
@@ -2814,6 +3018,7 @@ impl App {
         let title = tab.title();
         let error = tab.error.clone();
         let pending = tab.pending.clone();
+        let pip = self.pip;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BACKGROUND))
@@ -2849,6 +3054,18 @@ impl App {
                         ui.add_space(10.0);
                         if ui.add(theme::primary("Watch")).clicked() {
                             *action = Some(Action::Start(index));
+                        }
+                        // A compact window with nothing playing has no bar of
+                        // its own, so it keeps the way back out of one.
+                        if pip {
+                            ui.add_space(6.0);
+                            if ui
+                                .button("Expand")
+                                .on_hover_text("P leaves picture-in-picture")
+                                .clicked()
+                            {
+                                *action = Some(Action::TogglePip);
+                            }
                         }
                     }
                 });
@@ -2912,12 +3129,91 @@ impl App {
             })
             .collect()
     }
+
+    /// A window with no title bar has no border to drag bigger by either, and
+    /// Windows does not make one up: eight thin strips along the edges and
+    /// corners ask the window manager for the resize the frame used to give.
+    /// macOS keeps a resize border of its own outside the content, so there
+    /// these only catch what the system leaves in the picture.
+    fn ui_resize_edges(&self, ui: &mut egui::Ui) {
+        use egui::viewport::ResizeDirection;
+
+        let screen = ui.ctx().content_rect();
+        let edge = 6.0;
+        let corner = edge * 2.0;
+        let (left, right) = (screen.left(), screen.right());
+        let (top, bottom) = (screen.top(), screen.bottom());
+
+        let handles = [
+            (
+                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, top + edge)),
+                ResizeDirection::North,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(left, bottom - edge), egui::pos2(right, bottom)),
+                ResizeDirection::South,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + edge, bottom)),
+                ResizeDirection::West,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(right - edge, top), egui::pos2(right, bottom)),
+                ResizeDirection::East,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + corner, top + corner),
+                ),
+                ResizeDirection::NorthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(right - corner, top),
+                    egui::pos2(right, top + corner),
+                ),
+                ResizeDirection::NorthEast,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left, bottom - corner),
+                    egui::pos2(left + corner, bottom),
+                ),
+                ResizeDirection::SouthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(right - corner, bottom - corner),
+                    egui::pos2(right, bottom),
+                ),
+                ResizeDirection::SouthEast,
+            ),
+        ];
+
+        for (index, (rect, direction)) in handles.into_iter().enumerate() {
+            let response = ui.interact(
+                rect,
+                egui::Id::unique(("rustich-resize", index)),
+                egui::Sense::drag(),
+            );
+            if response.drag_started() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         self.stats.save();
         self.config.save();
+        // The players are let go here, while the GL context their render
+        // contexts belong to is still alive, rather than whenever the app is
+        // finally dropped.
+        self.retired.clear();
+        self.tabs.clear();
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2928,13 +3224,17 @@ impl eframe::App for App {
         let mut action: Option<Action> = None;
 
         if !self.pip {
-            self.ui_strip(ui, &mut action);
+            self.ui_strip(ui.ctx(), &mut action);
         }
 
         match self.active {
             Some(index) if index < self.tabs.len() => self.ui_tab(ui, index, &mut action),
             _ => self.ui_home(ui, &mut action),
         }
+
+        // Without a title bar the window has no frame of its own to resize by,
+        // so the edges are ours. They come last, over the picture's own clicks.
+        self.ui_resize_edges(ui);
 
         if let Some(action) = action {
             self.apply(ui.ctx(), action);

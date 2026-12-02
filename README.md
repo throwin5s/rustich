@@ -92,6 +92,11 @@ Hardware decoding becomes D3D11VA there instead of VideoToolbox; if the OpenGL
 render context cannot be created the player falls back to mpv's own window, and
 the status line says so.
 
+A window without a title bar gets no border to resize by on Windows, so the app
+draws its own: six points along each edge and corner. What that cannot bring back
+is Aero Snap — dragging the window into a screen edge to tile it needs the
+window's own frame, and there is none.
+
 Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 
 ## Using it
@@ -101,6 +106,16 @@ The window has a tab strip, and a tab is a channel or a grid of them.
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter: it opens
   as a tab and starts. The `+` in the strip opens one too, and the recents are a
   click each; the last twelve are remembered, with *Remove* per row.
+- The window has no title bar of its own: the strip is the handle. Drag the empty
+  part of it to move the window, double click it to make the window big, and the
+  `⋯` at its right end is *Minimize*, *Maximize* and *Close*. The edges and
+  corners of the window still resize it.
+- The strip floats over the picture rather than taking a row of its own, and
+  slides away when the pointer is elsewhere — a strip of channel names is the one
+  thing here that never changes for hours, and that is what burns into a screen.
+  It comes back when the pointer reaches the top of the window, and picking a tab
+  brings it down for a moment with the tab scrolled into sight. *Settings · Window
+  · Tabs* keeps it down permanently if you would rather have that.
 - The tab strip is alive in two small ways: an accent line glides under the tab
   that is showing, and picking a tab fades its picture in over a sixth of a
   second. Both stop asking for frames the moment they land, so a still window
@@ -186,8 +201,8 @@ it. The picture is letterboxed beside the column rather than under it.
   quality selector, with the variant it settled on beside it, and the stream's
   own qualities under it. Picking one of those pins that tab (or that tile) to
   it, and picking `Auto` again hands it back.
-- Settings holds the preferred quality, the ad switch, the chat switches, the
-  volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
+- Settings holds the preferred quality, the ad switch, the chat switches, whether
+  the tab strip hides itself, the volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
   served far fewer ads server-side; the token just makes Twitch treat you as that
   account. Every row lines up the same way, so the panel reads as a list rather
   than as four different layouts stacked on top of each other.
@@ -196,9 +211,10 @@ it. The picture is letterboxed beside the column rather than under it.
   effect at once. The settings are the same ones the home screen shows, so
   nothing has to be stopped to change them.
 
-The window is dark and softly rounded, with Twitch purple on the one button a
-screen is for and the platform's own UI font — no skin, no theme setting to
-fiddle with. The greys are picked so the small type clears the contrast a reader
+The window is dark and has no title bar; the cards and panels inside it keep
+their soft rounding, and Twitch purple sits on the one button a screen is for,
+with the platform's own UI font behind it — no skin, no theme setting to fiddle
+with. The greys are picked so the small type clears the contrast a reader
 needs, and there is one size and one radius scale rather than one per screen.
 
 - The `Stats` screen draws watch time as a bar chart, with the channels behind
@@ -280,12 +296,14 @@ one texture and shown through a moving window, up to 48 frames per emote and 60
 animated emotes at a time; animated ones are fetched at 1x, which keeps all of
 that to a few MB. If a picture has not arrived yet the word is shown.
 
-New chat lines are pushed up into place: each one is drawn a row below its slot
-and a few pixels to the right, then rises and fades in over about a fifth of a
-second while the lines above move up once, not frame by frame. A burst (joining a
-chat, switching channel) cascades in one line after another instead of starting
-together. Settings has a switch for each: *Emotes · Animate them* (the frames)
-and *New lines · Fade in* (the arrival).
+New chat lines fade in where they land, over about a fifth of a second, and only
+the newest eight do: a busy chat is twenty lines a second, and a screenful of
+lines each sliding up into place is what makes that feel like stuttering. Nothing
+moves but their opacity, so the lines above never shift and each row is laid out
+once. A burst (joining a chat, switching channels) starts its lines a little
+apart, but never more than a fifth of a second in total. Settings has a switch
+for each: *Emotes · Animate them* (the frames) and *New lines · Fade in* (the
+arrival).
 
 `rustich --chat tarik` prints a few lines and the emote sets from a terminal,
 without opening a window — the quickest way to tell chat apart from a stream
@@ -358,5 +376,12 @@ itself (see the token setting above); this filter is for everyone else.
   the app now holds one itself while something plays — `SetThreadExecutionState`
   on Windows, `caffeinate -d -i -w <pid>` on macOS, tied to the process so it
   cannot outlive the player.
+- Stopping a stream or closing its tab used to take the whole app down. Two
+  things did it: the player was destroyed without giving its mpv render context
+  back first, which mpv calls undefined behaviour, and the frame that was on the
+  screen at that moment still held a paint callback for the player that was gone.
+  Now the render context is freed before the core it belongs to, a callback that
+  outlives its player finds nothing to draw, and a player is let go at the start
+  of the next frame rather than in the middle of the one that asked for it.
 - Only live channels are supported — no VODs, no clips, no followed list. It is
   a player, not a client.

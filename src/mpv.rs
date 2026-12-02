@@ -81,6 +81,7 @@ struct Lib {
     render_context_render:
         unsafe extern "C" fn(*mut sys::mpv_render_context, *mut sys::mpv_render_param) -> c_int,
     render_context_update: unsafe extern "C" fn(*mut sys::mpv_render_context) -> u64,
+    render_context_free: unsafe extern "C" fn(*mut sys::mpv_render_context),
 }
 
 impl Lib {
@@ -130,6 +131,7 @@ impl Lib {
             render_context_create: symbol(handle, "mpv_render_context_create")?,
             render_context_render: symbol(handle, "mpv_render_context_render")?,
             render_context_update: symbol(handle, "mpv_render_context_update")?,
+            render_context_free: symbol(handle, "mpv_render_context_free")?,
         })
     }
 }
@@ -521,14 +523,49 @@ impl Player {
             }
         }))
     }
+
+    /// Gives the player, its video output and the OpenGL context mpv renders
+    /// through back, in the order mpv asks for: the render context before the
+    /// core that owns it.
+    ///
+    /// Both pointers are cleared first, because a paint callback for this tile
+    /// may still be queued for the frame being drawn: it then finds nothing to
+    /// draw instead of calling into a core that no longer exists, which is what
+    /// used to take the whole app down when a stream was stopped or its tab
+    /// closed.
+    fn close(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+
+        let render = match self.state.lock() {
+            Ok(mut state) => {
+                state.handle = std::ptr::null_mut();
+                let render = state.render;
+                state.render = std::ptr::null_mut();
+                // A tile's off-screen picture is a texture of this app, not of
+                // mpv, and can only be deleted with a GL context current.
+                if let Some(target) = state.target.take() {
+                    if let Ok(mut graves) = GRAVEYARD.lock() {
+                        graves.push(target);
+                    }
+                }
+                render
+            }
+            Err(_) => std::ptr::null_mut(),
+        };
+
+        if !render.is_null() {
+            unsafe { (self.lib.render_context_free)(render) };
+        }
+        unsafe { (self.lib.terminate_destroy)(self.handle) };
+        self.handle = std::ptr::null_mut();
+    }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe { (self.lib.terminate_destroy)(self.handle) };
-            self.handle = std::ptr::null_mut();
-        }
+        self.close();
     }
 }
 
@@ -541,6 +578,30 @@ struct Target {
     texture: glow::Texture,
     width: i32,
     height: i32,
+}
+
+/// Targets of players that are gone. They belong to the app's OpenGL context,
+/// so they cannot be deleted where the player is dropped — a player gives its
+/// pictures back from `App::tick`, which runs before the frame is painted but
+/// without a context of its own to delete anything in. The next paint callback
+/// collects them.
+static GRAVEYARD: Mutex<Vec<Target>> = Mutex::new(Vec::new());
+
+/// Deletes the off-screen pictures of players that have gone, now that a GL
+/// context is at hand.
+fn sweep(gl: &glow::Context) {
+    let Ok(mut graves) = GRAVEYARD.lock() else {
+        return;
+    };
+    if graves.is_empty() {
+        return;
+    }
+    for target in graves.drain(..) {
+        unsafe {
+            gl.delete_framebuffer(target.fbo);
+            gl.delete_texture(target.texture);
+        }
+    }
 }
 
 /// Creates the render context once, on the first frame; false when it failed.
@@ -683,6 +744,8 @@ fn release_target(state: &mut RenderState, gl: &glow::Context) {
 }
 
 fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::PaintCallbackInfo) {
+    sweep(gl);
+
     if state.handle.is_null() || !ensure_context(state) {
         return;
     }
