@@ -348,6 +348,10 @@ pub struct App {
     fullscreen: bool,
     pip: bool,
     window_before_pip: Option<(egui::Vec2, Option<egui::Pos2>)>,
+    /// The size and place the window had before it covered the monitor on
+    /// Windows, where fullscreen is this app's own.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    window_before_full: Option<(Option<egui::Vec2>, Option<egui::Pos2>)>,
     dirty: bool,
     last_save: Instant,
     autoplay: Option<String>,
@@ -486,6 +490,7 @@ impl App {
             fullscreen: false,
             pip: false,
             window_before_pip: None,
+            window_before_full: None,
             dirty: false,
             last_save: Instant::now(),
             autoplay,
@@ -1145,6 +1150,63 @@ impl App {
         }
     }
 
+    /// Fullscreen on Windows, done here instead of by the window manager: the
+    /// window has no frame, so fullscreen is this window covering the monitor
+    /// and sitting above the taskbar.
+    ///
+    /// The system's own borderless fullscreen was leaving the top of the screen
+    /// to whatever was behind it — a bar across the top of an otherwise
+    /// fullscreen picture. This pins the window to the monitor's corner, gives
+    /// it the monitor's size and puts the size and place it had back on the way
+    /// out. A monitor to the right of the main one is not measured here, so a
+    /// window on one falls back to the system's own fullscreen.
+    #[cfg(windows)]
+    fn windows_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if !on {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            if let Some((size, position)) = self.window_before_full.take() {
+                if let Some(size) = size {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
+                if let Some(position) = position {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                }
+            }
+            return;
+        }
+
+        let info = ctx.input(|i| i.viewport().clone());
+        let Some(monitor) = info.monitor_size else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            return;
+        };
+
+        let position = info.outer_rect.map(|rect| rect.min);
+        let beside = position
+            .map(|position| position.x < 0.0 || position.y < 0.0 || position.x >= monitor.x || position.y >= monitor.y)
+            .unwrap_or(false);
+        if beside {
+            // Another monitor: only the one whose corner is known is measured.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            return;
+        }
+
+        self.window_before_full = Some((info.inner_rect.map(|rect| rect.size()), position));
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        // Above the taskbar, rather than under it.
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        // The corner first, then the size: a window grown before it is moved
+        // is clamped by the screen it is still on.
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::Pos2::ZERO));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(monitor));
+    }
+
     /// Loading, playback state mirroring and the occasional config write.
     fn tick(&mut self, ctx: &egui::Context) {
         // The players of a tab that was stopped or closed, and of a tile that
@@ -1486,6 +1548,9 @@ impl App {
             }
             Action::Fullscreen(on) => {
                 self.fullscreen = on;
+                #[cfg(windows)]
+                self.windows_fullscreen(ctx, on);
+                #[cfg(not(windows))]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             }
             Action::SwitchVariant(variant) => {
@@ -1538,6 +1603,9 @@ impl App {
                     // Fullscreen and a small window do not mix.
                     if self.fullscreen {
                         self.fullscreen = false;
+                        #[cfg(windows)]
+                        self.windows_fullscreen(ctx, false);
+                        #[cfg(not(windows))]
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     }
 
@@ -2702,10 +2770,15 @@ impl App {
         }
 
         let ctx = root.ctx().clone();
-        let fullscreen = ctx
-            .input(|i| i.viewport().fullscreen)
-            .unwrap_or(self.fullscreen);
-        self.fullscreen = fullscreen;
+        // On Windows fullscreen is this app's own window covering the monitor,
+        // so the window manager reports nothing about it.
+        #[cfg(not(windows))]
+        {
+            self.fullscreen = ctx
+                .input(|i| i.viewport().fullscreen)
+                .unwrap_or(self.fullscreen);
+        }
+        let fullscreen = self.fullscreen;
 
         // The shortcuts, but never while a field has the keyboard: typing a
         // token should not mute, pause or enter fullscreen. Tab is left to the
@@ -3417,8 +3490,11 @@ impl eframe::App for App {
         }
 
         // Without a title bar the window has no frame of its own to resize by,
-        // so the edges are ours. They come last, over the picture's own clicks.
-        self.ui_resize_edges(ui);
+        // so the edges are ours. They come last, over the picture's own clicks,
+        // and a window that covers the screen has no edges to drag.
+        if !self.fullscreen {
+            self.ui_resize_edges(ui);
+        }
 
         if let Some(action) = action {
             self.apply(ui.ctx(), action);

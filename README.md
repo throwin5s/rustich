@@ -98,9 +98,15 @@ is Aero Snap — dragging the window into a screen edge to tile it needs the
 window's own frame, and there is none.
 
 The window is also cleared in the app's own dark, corner to corner, before any
-panel is laid on it. eframe's own clear leaves 70 of 255 alpha free, and a window
-without a frame is composited with that alpha: in fullscreen the bright desktop
-behind it showed through as a bar along the top of the screen.
+panel is laid on it, rather than in eframe's translucent grey.
+
+Fullscreen on Windows is this app's own: the window is pinned to the corner of
+the monitor, given the monitor's size and put above the taskbar, rather than
+handed to the system's borderless fullscreen — which left the top of the screen
+to whatever was behind it, a bar across the top of an otherwise fullscreen
+picture. A window on a monitor beside the main one still goes to the system,
+because only the main monitor's corner is known here. Leaving fullscreen puts
+back the size and the place the window had.
 
 Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 
