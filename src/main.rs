@@ -7,6 +7,7 @@ mod ads;
 mod app;
 mod awake;
 mod chat;
+mod chatterino;
 mod clock;
 mod fonts;
 mod mem;

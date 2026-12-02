@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use crate::awake::KeepAwake;
 use crate::chat::Chat;
+use crate::chatterino;
 use crate::config::Config;
 use crate::mpv::Player;
 use crate::proxy::{Proxy, Snapshot};
@@ -61,6 +62,8 @@ enum Action {
     /// The next (or previous) tab, for Ctrl+Tab.
     Next(bool),
     Panel(Panel),
+    /// The chat setting was switched to or away from Chatterino.
+    Chatterino,
     TogglePip,
     Volume(f32),
     Quality(Quality),
@@ -317,6 +320,9 @@ pub struct App {
     resolving: Option<(usize, Receiver<(String, Result<Vec<Variant>, String>)>)>,
     /// The chats, the most recently used first.
     chats: Vec<Chat>,
+    /// The channel last handed to Chatterino, so asking for the same one again
+    /// does not open a second window on it.
+    chatterino_for: Option<String>,
     /// The strip's plus, and what is typed into it.
     add_open: bool,
     add_input: String,
@@ -406,9 +412,17 @@ impl App {
             .map(|channel| Tab::channel(channel.clone()))
             .collect();
 
+        // Chatterino, when the settings ask for it, is the chat: the column this
+        // app draws does not open on launch to sit empty beside its window.
+        let panel = if config.chatterino {
+            Panel::None
+        } else {
+            Panel::Chat
+        };
+
         let mut app = App {
             view: View::Watch,
-            panel: Panel::Chat,
+            panel,
             stats_range: stats::Range::Week,
             stats: Stats::load(),
             awake: KeepAwake::new(),
@@ -441,6 +455,7 @@ impl App {
             active: None,
             resolving: None,
             chats: Vec::new(),
+            chatterino_for: None,
             add_open: false,
             add_input: String::new(),
             message: None,
@@ -911,6 +926,55 @@ impl App {
         );
         self.chats.truncate(MAX_CHATS);
         self.chats.first_mut()
+    }
+
+    /// The channel of the tab that is showing, which the chat follows.
+    fn shown_channel(&self) -> Option<String> {
+        let index = self.active?;
+        self.tabs
+            .get(index)?
+            .focused()
+            .map(|channel| channel.to_string())
+    }
+
+    /// The chat: the column this app draws, or Chatterino's own window when the
+    /// settings ask for that. Never both, since they would be the same messages
+    /// twice, and the second window on one channel is nobody's idea of a chat.
+    fn show_chat(&mut self) {
+        if !self.config.chatterino {
+            self.panel = Panel::Chat;
+            return;
+        }
+
+        self.panel = Panel::None;
+
+        let Some(channel) = self.shown_channel() else {
+            return;
+        };
+        if self.chatterino_for.as_deref() == Some(channel.as_str()) {
+            self.message(format!("{channel} is already open in Chatterino"));
+            return;
+        }
+
+        match chatterino::open(&channel) {
+            Ok(()) => {
+                self.chatterino_for = Some(channel.clone());
+                self.message(format!("{channel} is open in Chatterino"));
+            }
+            Err(err) => self.message(err),
+        }
+    }
+
+    /// The chat setting was switched: Chatterino taking over closes the column
+    /// this app draws, and its connections with it, since nothing is showing
+    /// them any more.
+    fn use_chatterino(&mut self) {
+        if self.config.chatterino {
+            self.chats.clear();
+            self.panel = Panel::None;
+            self.chatterino_for = None;
+            self.show_chat();
+        }
     }
 
     /// Reopens one tile on another variant, keeping its place in the grid.
@@ -1401,6 +1465,12 @@ impl App {
                 self.activate(next);
             }
             Action::Panel(panel) => {
+                if panel == Panel::Chat && self.config.chatterino {
+                    // Chatterino is the chat, so the button opens its window
+                    // rather than a column this app would never draw.
+                    self.show_chat();
+                    return;
+                }
                 // Picking the column that is already open closes it.
                 self.panel = if self.panel == panel {
                     Panel::None
@@ -1408,6 +1478,7 @@ impl App {
                     panel
                 };
             }
+            Action::Chatterino => self.use_chatterino(),
             Action::TogglePip => {
                 let tiles = self
                     .active
@@ -1741,6 +1812,18 @@ impl App {
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
+                theme::setting(ui, "Chat", |ui| {
+                    if ui
+                        .checkbox(&mut self.config.chatterino, "Use Chatterino")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("C opens the chat in its own window instead of this column")
+                        .changed()
+                    {
+                        self.dirty = true;
+                        *action = Some(Action::Chatterino);
+                    }
+                });
+
                 theme::setting(ui, "Emotes", |ui| {
                     if ui
                         .checkbox(&mut self.config.animate_emotes, "Animate them")
@@ -2825,7 +2908,8 @@ impl App {
 
         // The controls fade out while the pointer rests and come back the moment
         // it moves: a player that keeps its chrome up has a stripe over the
-        // picture for as long as it plays.
+        // picture for as long as it plays. The column's heading goes with them;
+        // the chat's own lines never do, because they are what is being read.
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let moved = match (pointer, self.pointer_seen) {
             (Some(now), Some(then)) => now != then,
@@ -2845,22 +2929,26 @@ impl App {
             .map(|pos| self.bar_rect.is_some_and(|rect| rect.contains(pos)))
             .unwrap_or(false);
         let near_bottom = pointer
-            .map(|pos| pos.y > video.bottom() - 120.0)
+            .map(|pos| pos.y > video.bottom() - 120.0 && pos.x <= video.right())
             .unwrap_or(false);
         let paused = self.tabs[index]
             .tiles
             .get(focus)
             .map(|tile| tile.paused)
             .unwrap_or(false);
-        let open_panel = self.panel != Panel::None;
 
+        // A column being open used to keep them up: the chat pinned the bar over
+        // the picture for as long as it was there, and a bar that never goes
+        // away is the stripe that burns into a screen. Only a paused picture,
+        // the bar itself and the bottom of the picture hold them now, and the
+        // bottom of the column beside it is reading chat, not asking for them.
         let target = if self.pip {
             if pointer.is_some() {
                 1.0
             } else {
                 0.0
             }
-        } else if paused || open_panel || holding || near_bottom || !resting {
+        } else if paused || holding || near_bottom || !resting {
             1.0
         } else {
             0.0
@@ -2956,6 +3044,10 @@ impl App {
             Panel::None => return,
         };
         let panel = self.panel;
+        // The heading fades with the bar. It is a frame behind it, because the
+        // bar is laid out after this column, which is a sixth of a second of a
+        // fade and not a jump.
+        let chrome = self.chrome;
         let mut close = false;
         let mut chat_close = false;
 
@@ -2969,25 +3061,38 @@ impl App {
                 // of the window and the strip floats over its top.
                 ui.add_space(TAB_HEIGHT * self.strip);
 
-                egui::Sides::new().show(
-                    ui,
-                    |ui| {
-                        ui.label(egui::RichText::new(heading).strong());
-                    },
-                    |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("×").color(theme::FAINT))
+                // The chat's heading is chrome like the bar's: a chat line
+                // moves, "Chat ×" sits in one place for hours, and that is
+                // what burns into a screen. It fades where it stands, so the
+                // lines under it never shift, and its × cannot be hit while it
+                // is gone.
+                let opacity = if panel == Panel::Chat { chrome } else { 1.0 };
+                let catch = opacity > 0.5;
+                ui.scope(|ui| {
+                    ui.multiply_opacity(opacity);
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.label(egui::RichText::new(heading).strong());
+                        },
+                        |ui| {
+                            if ui
+                                .add_enabled(
+                                    catch,
+                                    egui::Button::new(
+                                        egui::RichText::new("×").color(theme::FAINT),
+                                    )
                                     .frame(false)
                                     .small(),
-                            )
-                            .on_hover_text("close this column")
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    },
-                );
+                                )
+                                .on_hover_text("close this column")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        },
+                    );
+                });
                 ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()

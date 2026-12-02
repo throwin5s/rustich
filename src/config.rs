@@ -16,6 +16,9 @@ pub struct Config {
     pub auto_update: bool,
     pub animate_emotes: bool,
     pub animate_messages: bool,
+    /// Whether the chat is Chatterino's own window rather than the column this
+    /// app draws. Neither is ever on screen at once: they are the same messages.
+    pub chatterino: bool,
     /// Whether the tab strip slides away when the pointer leaves it. A strip of
     /// channel names never changes, and a picture that never changes is what
     /// burns into a screen.
@@ -41,6 +44,7 @@ impl Default for Config {
             auto_update: true,
             animate_emotes: true,
             animate_messages: true,
+            chatterino: false,
             hide_tabs: true,
             recents: Vec::new(),
             multi: Vec::new(),
@@ -101,6 +105,7 @@ impl Config {
                 "auto_update" => config.auto_update = value == "1",
                 "animate_emotes" => config.animate_emotes = value == "1",
                 "animate_messages" => config.animate_messages = value == "1",
+                "chatterino" => config.chatterino = value == "1",
                 "hide_tabs" => config.hide_tabs = value == "1",
                 "recent" if !value.is_empty() => {
                     let name = value.to_string();
@@ -150,6 +155,10 @@ impl Config {
         out.push_str(&format!(
             "animate_messages={}\n",
             if self.animate_messages { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "chatterino={}\n",
+            if self.chatterino { 1 } else { 0 }
         ));
         out.push_str(&format!(
             "hide_tabs={}\n",

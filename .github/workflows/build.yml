@@ -144,6 +144,8 @@ jobs:
           - Twitch chat with 7TV, BetterTTV and FrankerFaceZ emotes, read-only
           - Auto quality follows the connection, Tab walks through recent channels
           - Watch time per channel in a Stats tab, volume slider in the player
+          - The controls and the strip fade when the pointer rests; the chat
+          stays, or runs in Chatterino's own window instead
           - Built-in updater (this download is the last one you do by hand)
           - The display stays awake while a stream plays
           - no console window behind the player

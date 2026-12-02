@@ -136,10 +136,23 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   the picture pauses it (in a grid it gives that tile the sound instead).
 - The shortcuts stay out of the way while a field has the keyboard, so typing a
   token cannot pause or mute anything.
-- The controls fade out after a few seconds of a still pointer and come back the
-  moment it moves; a pause, an open column or the pointer resting along the
-  bottom keeps them up. On a narrow window they wrap onto a second row instead
-  of running off the edge.
+- The controls fade out after three seconds of a still pointer and come back the
+  moment it moves, and the heading over the column goes with them; only the
+  chat's own lines stay, because they are what is being read. A paused picture
+  keeps them up, and so does resting the pointer on the bar or reaching for the
+  bottom of the picture — the bottom of the column beside it is reading chat, not
+  asking for a bar. A column being open keeps nothing up: the chat used to pin
+  the bar over the picture for as long as it was there. On a narrow window they
+  wrap onto a second row instead of running off the edge.
+- *Settings · Chat · Use Chatterino* hands the chat to Chatterino instead: `C`,
+  the bar's *Chat* and the setting open the channel in that client's own window
+  (`chatterino -c <channel>`), and this app never draws its column beside it.
+  The stream keeps playing while the chat runs in a window of its own — in
+  picture-in-picture and fullscreen too — and nothing here joins IRC at all, so
+  no memory goes to messages that are shown somewhere else. Chatterino is not
+  bundled: chatterino.com, from where its installers put it on the `PATH` this
+  app looks along, or in `Applications` on macOS. Asking twice for one channel
+  does not open a second window on it.
 - *PiP* (or `P`) puts the video in a 420×236 window without a title bar that
   stays on top of everything, in the bottom right: the strip, the column and the
   badge step aside, and a short bar of its own — pause, mute, expand, stop —
@@ -201,8 +214,9 @@ it. The picture is letterboxed beside the column rather than under it.
   quality selector, with the variant it settled on beside it, and the stream's
   own qualities under it. Picking one of those pins that tab (or that tile) to
   it, and picking `Auto` again hands it back.
-- Settings holds the preferred quality, the ad switch, the chat switches, whether
-  the tab strip hides itself, the volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
+- Settings holds the preferred quality, the ad switch, the chat switches and
+  whether Chatterino is the chat, whether the tab strip hides itself, the volume
+  and an optional Twitch OAuth token. Turbo or subscribed accounts get
   served far fewer ads server-side; the token just makes Twitch treat you as that
   account. Every row lines up the same way, so the panel reads as a list rather
   than as four different layouts stacked on top of each other.
