@@ -22,7 +22,10 @@ use crate::theme;
 const MAX_MESSAGES: usize = 200;
 const VISIBLE_MESSAGES: usize = 80;
 const MAX_TEXTURES: usize = 400;
-const EMOTE_HEIGHT: f32 = 26.0;
+const EMOTE_HEIGHT: f32 = 28.0;
+/// The width of the time-of-day column, so every name down the panel starts at
+/// the same place instead of stepping in and out with the length of the clock.
+const TIME_WIDTH: f32 = 36.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
 /// How long a new line takes to fade in, in seconds.
 const ENTRANCE: f32 = 0.18;
@@ -288,39 +291,20 @@ impl Chat {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, close: &mut bool) {
-        egui::Sides::new().show(
-            ui,
-            |ui| {
-                ui.label(
-                    egui::RichText::new(format!("#{}", self.channel))
-                        .strong()
-                        .color(egui::Color32::from_gray(220)),
-                );
-                if !self.status.is_empty() {
-                    ui.label(egui::RichText::new(&self.status).small().color(theme::FAINT));
-                }
-            },
-            |ui| {
-                if ui
-                    .small_button("Close")
-                    .on_hover_text("C brings the chat back")
-                    .clicked()
-                {
-                    *close = true;
-                }
-            },
-        );
-        ui.add_space(6.0);
+    pub fn ui(&mut self, ui: &mut egui::Ui, opacity: f32, close: &mut bool) {
+        self.heading(ui, opacity, close);
 
         let mut needed: Vec<String> = Vec::new();
         let animate = self.animate_messages;
+        let channel = self.channel.clone();
 
         {
             let emotes = &self.emotes;
 
+            // One scroll area per channel, so coming back to a chat finds the
+            // place you left it rather than the other channel's.
             let area = egui::ScrollArea::vertical()
-                .id_salt("rustich-chat-log")
+                .id_salt(("rustich-chat-log", channel.as_str()))
                 .stick_to_bottom(self.pinned)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -329,6 +313,10 @@ impl Chat {
                     // second, and a screenful of lines each sliding up into
                     // place is what made it feel like it was stuttering.
                     let fading = self.messages.len().saturating_sub(ENTRANCE_LINES);
+                    // A message's own wrapped lines are 4 px apart (`row`), so
+                    // messages need a little more than that to read as separate
+                    // from one another rather than as more of the same.
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
                     for (offset, message) in self.messages.iter().skip(start).enumerate() {
                         let progress = if animate && start + offset >= fading {
@@ -338,9 +326,7 @@ impl Chat {
                         };
 
                         if progress >= 1.0 {
-                            ui.horizontal_wrapped(|ui| {
-                                row(ui, emotes, &mut needed, message);
-                            });
+                            row(ui, emotes, &mut needed, message);
                             continue;
                         }
 
@@ -351,11 +337,13 @@ impl Chat {
 
                         let before = ui.opacity();
                         ui.set_opacity(before * ease_out(progress));
-                        ui.horizontal_wrapped(|ui| {
-                            row(ui, emotes, &mut needed, message);
-                        });
+                        row(ui, emotes, &mut needed, message);
                         ui.set_opacity(before);
                     }
+
+                    // Room under the last line, so the newest one is never
+                    // pressed against the bottom edge.
+                    ui.add_space(4.0);
                 });
 
             // Scrolling away from the bottom stops the log following new lines,
@@ -368,6 +356,69 @@ impl Chat {
         for url in needed {
             self.request(&url);
         }
+    }
+
+    /// The channel and, when the socket has something to say, its status: a
+    /// small dot while the chat is connected, and the reason when it is not.
+    /// The column's × sits at the end of the same row, so a chat is one heading
+    /// rather than a "Chat" over a channel name.
+    fn heading(&self, ui: &mut egui::Ui, opacity: f32, close: &mut bool) {
+        // Chrome like the bar: a line moves, the channel's name sits in one
+        // place all evening, so it fades where it stands. The × does not: it
+        // is the only way to put the chat away with the mouse, and a control
+        // that fades out of reach is not one.
+        egui::Sides::new().show(
+            ui,
+            |ui| {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(opacity);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(format!("#{}", self.channel))
+                                .strong()
+                                .color(egui::Color32::from_gray(226)),
+                        );
+
+                        if self.status.is_empty() {
+                            let (dot, response) =
+                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, theme::LIVE);
+                            response.on_hover_text("joined Twitch chat");
+                        } else {
+                            ui.label(
+                                egui::RichText::new(&self.status)
+                                    .small()
+                                    .color(theme::FAINT),
+                            );
+                        }
+                    });
+                });
+            },
+            |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("×").color(theme::FAINT))
+                            .frame(false)
+                            .small(),
+                    )
+                    .on_hover_text("close the chat: C brings it back")
+                    .clicked()
+                {
+                    *close = true;
+                }
+            },
+        );
+
+        ui.add_space(6.0);
+
+        // A hairline under the heading, so the lines have a top to the panel
+        // rather than starting in the middle of it.
+        let (line, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(line, egui::CornerRadius::ZERO, theme::HAIRLINE);
+        ui.add_space(5.0);
     }
 
     fn request(&mut self, url: &str) {
@@ -422,60 +473,126 @@ fn ease_out(progress: f32) -> f32 {
 
 /// One line: when it arrived, who said it and what they are in the channel,
 /// then their words, with emotes as pictures.
+///
+/// The time sits in a column of its own at the left edge, and the rest of the
+/// line wraps as one block beside it, so a long message breaks under its own
+/// name and a column of names stays a column.
 fn row(
     ui: &mut egui::Ui,
     emotes: &HashMap<String, Emote>,
     needed: &mut Vec<String>,
     message: &Message,
 ) {
-    ui.spacing_mut().item_spacing.x = 4.0;
-    ui.label(egui::RichText::new(&message.at).small().color(theme::FAINT));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
 
-    for badge in &message.badges {
-        ui.label(
-            egui::RichText::new(badge)
-                .small()
-                .strong()
-                .color(theme::ACCENT_LIGHT),
+        // The time's column is reserved before the line is laid out, so every
+        // name in the panel starts at the same place. `horizontal_top` puts the
+        // reservation at the row's top, and the block's first line starts at
+        // `interact_size.y` tall with its text centred, so half of that is the
+        // middle of the line the time belongs beside.
+        let (_, clock) = ui.allocate_space(egui::vec2(TIME_WIDTH, 0.0));
+        ui.painter().text(
+            egui::pos2(
+                clock.left(),
+                clock.top() + ui.spacing().interact_size.y * 0.5,
+            ),
+            egui::Align2::LEFT_CENTER,
+            &message.at,
+            egui::FontId::proportional(theme::CAPTION),
+            theme::FAINT,
         );
-    }
 
-    ui.label(
-        egui::RichText::new(format!("{}:", message.author))
-            .color(message.color)
-            .strong(),
-    );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 
-    for part in &message.parts {
-        match &part.emote {
-            Some(url) => match emotes.get(url) {
-                Some(emote) => {
-                    let size = emote.texture.size_vec2();
-                    let height = EMOTE_HEIGHT;
-                    let frame_width = size.x / emote.frames.max(1) as f32;
-                    let width = if size.y > 0.0 {
-                        height * frame_width / size.y
-                    } else {
-                        height
-                    };
-                    ui.add(
-                        egui::Image::new((emote.texture.id(), egui::vec2(width, height)))
-                            .uv(emote.uv())
-                            .fit_to_exact_size(egui::vec2(width, height)),
-                    );
-                }
-                None => {
-                    needed.push(url.clone());
-                    ui.label(
-                        egui::RichText::new(&part.text).color(egui::Color32::from_gray(150)),
-                    );
-                }
-            },
-            None => {
-                ui.label(&part.text);
+            for badge in &message.badges {
+                pill(ui, badge);
             }
-        }
+
+            ui.label(
+                egui::RichText::new(format!("{}:", message.author))
+                    .color(message.color)
+                    .strong(),
+            );
+
+            // Words are laid down as one label per run of text, not one per
+            // word: a sentence is kerned and spaced by the font rather than
+            // by the gaps between widgets.
+            let mut run = String::new();
+            for part in &message.parts {
+                match &part.emote {
+                    Some(url) => {
+                        flush(ui, &mut run);
+                        match emotes.get(url) {
+                            Some(emote) => emote_image(ui, emote),
+                            None => {
+                                needed.push(url.clone());
+                                ui.label(egui::RichText::new(&part.text).color(theme::MUTED));
+                            }
+                        }
+                    }
+                    None => {
+                        if !run.is_empty() {
+                            run.push(' ');
+                        }
+                        run.push_str(&part.text);
+                    }
+                }
+            }
+            flush(ui, &mut run);
+        });
+    });
+}
+
+/// Puts a run of plain words on the line, and empties it.
+fn flush(ui: &mut egui::Ui, run: &mut String) {
+    if run.is_empty() {
+        return;
     }
+    ui.label(egui::RichText::new(run.as_str()).color(theme::TEXT));
+    run.clear();
+}
+
+fn emote_image(ui: &mut egui::Ui, emote: &Emote) {
+    let size = emote.texture.size_vec2();
+    let frame_width = size.x / emote.frames.max(1) as f32;
+    let width = if size.y > 0.0 {
+        EMOTE_HEIGHT * frame_width / size.y
+    } else {
+        EMOTE_HEIGHT
+    };
+    ui.add(
+        egui::Image::new((emote.texture.id(), egui::vec2(width, EMOTE_HEIGHT)))
+            .uv(emote.uv())
+            .fit_to_exact_size(egui::vec2(width, EMOTE_HEIGHT)),
+    );
+}
+
+/// A role, as the little filled pill a chat client puts beside a name instead
+/// of a word the same size as the message.
+fn pill(ui: &mut egui::Ui, label: &str) {
+    let color = match label {
+        "HOST" => theme::DANGER,
+        "MOD" => theme::LIVE,
+        "VIP" => egui::Color32::from_rgb(255, 172, 214),
+        _ => theme::ACCENT_LIGHT,
+    };
+
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), egui::FontId::proportional(9.5), color);
+    let size = egui::vec2(galley.size().x + 8.0, 14.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(3), tint(color, 44));
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+}
+
+/// The same hue at a fraction of its weight, for the pill behind a badge.
+fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 fn build_parts(
@@ -847,7 +964,7 @@ fn collect_7tv(json: &serde_json::Value, urls: &mut HashMap<String, String>) {
         let (Some(name), Some(id)) = (emote["name"].as_str(), emote["id"].as_str()) else {
             continue;
         };
-        // An animated emote is drawn at 26 px, so 1x is enough and keeps all
+        // An animated emote is drawn at 28 px, so 1x is enough and keeps all
         // of its frames to a quarter of the memory 2x would need.
         let animated = emote["data"]["animated"].as_bool().unwrap_or(false);
         let size = if animated { "1x" } else { "2x" };
