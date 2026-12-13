@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,6 +7,8 @@ use eframe::egui;
 
 use std::path::PathBuf;
 
+use crate::account::{self, Account, Channel};
+use crate::auto::Auto;
 use crate::awake::KeepAwake;
 use crate::chat::Chat;
 use crate::chatterino;
@@ -28,6 +30,7 @@ const HEADERS: [(&str, &str); 2] = [
 enum View {
     Watch,
     Stats,
+    Settings,
 }
 
 /// Which column is open on the right of the picture: the chat, the watch time,
@@ -48,6 +51,7 @@ enum Action {
     /// The grid, as one tab.
     OpenGrid(Vec<String>),
     Activate(usize),
+    Home,
     CloseTab(usize),
     /// Start a tab that has no players left.
     Start(usize),
@@ -55,6 +59,8 @@ enum Action {
     Add,
     /// Stop the tab that is showing, keeping its place in the strip.
     Stop,
+    /// Jump the picture to the live edge.
+    GoLive,
     TogglePause,
     ToggleMute,
     Fullscreen(bool),
@@ -74,6 +80,7 @@ enum Action {
     ResetStats,
     ForgetEverything,
     Forget(String),
+    ToggleFavorite(String),
     /// One more channel in the grid that is showing.
     AddTile(String),
     /// Give one tile of a grid the sound, the chat and the controls.
@@ -84,10 +91,6 @@ enum Action {
 
 /// The size of the picture-in-picture window, 16:9.
 const PIP_SIZE: egui::Vec2 = egui::vec2(420.0, 236.0);
-/// How far from the right edge it sits.
-const PIP_MARGIN: f32 = 24.0;
-/// How far from the bottom, which clears a taskbar or a dock.
-const PIP_BOTTOM: f32 = 72.0;
 /// The smallest the window goes while it is in picture-in-picture; without
 /// lowering this, Windows clamps the window back to the normal minimum size.
 const PIP_MIN: egui::Vec2 = egui::vec2(240.0, 140.0);
@@ -115,21 +118,10 @@ const CHROME_IDLE: Duration = Duration::from_secs(3);
 const CHROME_FADE: f32 = 0.18;
 /// How long a tab switch takes to fade its picture in, in seconds.
 const SWITCH_FADE: f32 = 0.16;
-/// Past this much memory Auto steps down whatever playback is doing: a decoder
-/// holding half the machine is not what a stream needs.
-const AUTO_MEMORY_CEILING: u64 = 700 * 1024 * 1024;
-/// How long a picture plays without a rebuffer before Auto takes the next step
-/// up. A step reopens the player, which is a second of black, so this is not a
-/// frame's worth.
-const AUTO_GRACE: Duration = Duration::from_secs(8);
-/// How long Auto waits after a step before it considers another one, so a
-/// marginal connection settles on one quality instead of walking up and down.
-const AUTO_SETTLE: Duration = Duration::from_secs(6);
-/// How recently a picture has to have stalled for Auto to count it as one.
-const AUTO_STALL: Duration = Duration::from_secs(15);
-/// The furthest up Auto goes. Above this Twitch is a handful of channels, and a
-/// picture gains nothing from one that is not on a 4K screen.
-const AUTO_HEIGHT: u32 = 1080;
+/// How far behind the end of its buffer a picture has to be before *Live*
+/// counts it as lag: mpv tops the buffer up a segment at a time, so the end of
+/// it is never exactly the picture.
+const LIVE_GAP: f64 = 0.75;
 
 /// How many channels a grid holds: each one is a decoder of its own.
 const MAX_TILES: usize = 4;
@@ -150,6 +142,9 @@ struct Tile {
     proxy: Proxy,
     player: Player,
     loaded: bool,
+    /// When the player was opened, so Auto can tell the first buffer fill from
+    /// a link that cannot keep up.
+    started: Instant,
     paused: bool,
     buffering: bool,
     /// mpv has run out of data and is waiting on the network, which is what
@@ -194,6 +189,7 @@ impl Tile {
             proxy,
             player,
             loaded: false,
+            started: Instant::now(),
             paused: false,
             buffering: true,
             stalled: false,
@@ -213,7 +209,8 @@ impl Tile {
     fn set_audio(&mut self, on: bool, volume: f32, muted: bool) {
         if self.audio != on {
             self.audio = on;
-            self.player.set_property("aid", if on { "auto" } else { "no" });
+            self.player
+                .set_property("aid", if on { "auto" } else { "no" });
         }
         self.player.set_volume(volume as f64);
         self.player.set_mute(muted || !on);
@@ -235,8 +232,32 @@ impl Tile {
     }
 }
 
-/// One tab of the strip: a channel, or a grid of them. A tab is warm while it
-/// has players; a cold one keeps its place and starts again when it is picked.
+enum Reopen {
+    Default,
+    Keep,
+    Auto(usize),
+    Pin(usize),
+}
+
+impl Reopen {
+    fn variant(
+        &self,
+        quality: Quality,
+        variants: &[Variant],
+        pinned: Option<usize>,
+        current: usize,
+    ) -> Option<usize> {
+        match *self {
+            Self::Default => pinned.or_else(|| quality.pick(variants)),
+            Self::Keep => Some(current),
+            Self::Auto(index) | Self::Pin(index) => Some(index),
+        }
+    }
+}
+
+type StreamLookup = Receiver<(String, Result<Vec<Variant>, String>)>;
+
+/// A warm tab has players. A cold tab keeps its place in the strip.
 struct Tab {
     grid: bool,
     /// The channels it plays.
@@ -250,6 +271,8 @@ struct Tab {
     pending: Option<String>,
     /// When the tab was last picked, for the warm budget.
     used: Instant,
+    /// What Auto quality knows about this tab's picture.
+    auto: Auto,
     /// Why it has nothing to show.
     error: Option<String>,
 }
@@ -264,6 +287,7 @@ impl Tab {
             queue: VecDeque::new(),
             pending: None,
             used: Instant::now(),
+            auto: Auto::new(),
             error: None,
         }
     }
@@ -277,6 +301,7 @@ impl Tab {
             queue: VecDeque::new(),
             pending: None,
             used: Instant::now(),
+            auto: Auto::new(),
             error: None,
         }
     }
@@ -323,8 +348,270 @@ impl Tab {
     }
 }
 
+enum LoginUpdate {
+    Code { code: String, url: String },
+    Finished(Result<Account, String>),
+}
+
+#[derive(Default)]
+struct TwitchUi {
+    account: Option<Account>,
+    login: Option<Receiver<LoginUpdate>>,
+    login_cancel: Option<mpsc::Sender<()>>,
+    activation: Option<(String, String)>,
+    login_error: Option<String>,
+    client_id_input: String,
+    favorite_input: String,
+    channels: Vec<Channel>,
+    channels_rx: Option<Receiver<Result<Vec<Channel>, String>>>,
+    channels_error: Option<String>,
+    refresh_at: Option<Instant>,
+    drafts: HashMap<String, String>,
+    send: Option<(String, Receiver<Result<(), String>>)>,
+    send_error: Option<(String, String)>,
+}
+
+impl TwitchUi {
+    fn tick(&mut self, ctx: &egui::Context, favorites: &[String]) {
+        if let Some(rx) = &self.login {
+            match rx.try_recv() {
+                Ok(LoginUpdate::Code { code, url }) => self.activation = Some((code, url)),
+                Ok(LoginUpdate::Finished(result)) => {
+                    self.login = None;
+                    self.login_cancel = None;
+                    self.activation = None;
+                    match result {
+                        Ok(account) => self.account = Some(account),
+                        Err(err) => self.login_error = Some(err),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.login = None;
+                    self.login_cancel = None;
+                    self.activation = None;
+                    self.login_error = Some("Twitch sign-in stopped. Try again.".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.channels_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("The channel check stopped.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.channels_rx = None;
+                match result {
+                    Ok(channels) => {
+                        self.channels = channels;
+                        self.channels_error = None;
+                    }
+                    Err(err) if err == account::SIGN_IN_AGAIN => self.session_ended(err),
+                    Err(err) => self.channels_error = Some(err),
+                }
+            }
+        }
+        if let Some(account) = &self.account {
+            let now = Instant::now();
+            if self.channels_rx.is_none() && self.refresh_at.is_none_or(|at| now >= at) {
+                self.refresh_at = Some(now + Duration::from_secs(60));
+                let account = account.clone();
+                let favorites = favorites.to_vec();
+                let (tx, rx) = mpsc::channel();
+                self.channels_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(account.channels(&favorites));
+                });
+            }
+        }
+
+        if let Some((channel, rx)) = &self.send {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "Could not confirm that Twitch posted your message.".into(),
+                )),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                match result {
+                    Ok(()) => {
+                        self.drafts.remove(channel);
+                    }
+                    Err(err) if err == account::SIGN_IN_AGAIN => self.session_ended(err),
+                    Err(err) => self.send_error = Some((channel.clone(), err)),
+                }
+                self.send = None;
+            }
+        }
+
+        if self.login.is_some() || self.channels_rx.is_some() || self.send.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(125));
+        } else if let Some(at) = self.refresh_at {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn session_ended(&mut self, message: String) {
+        self.account = None;
+        self.channels.clear();
+        self.channels_rx = None;
+        self.channels_error = None;
+        self.refresh_at = None;
+        self.login_error = Some(message);
+    }
+
+    fn account_controls(&mut self, ui: &mut egui::Ui, show_setup: bool) {
+        let ctx = ui.ctx().clone();
+        if let Some(account) = &self.account {
+            let sign_out = ui
+                .horizontal_wrapped(|ui| {
+                    ui.label(format!("Signed in as {}", account.login));
+                    ui.add_enabled(self.send.is_none(), egui::Button::new("Sign out"))
+                        .clicked()
+                })
+                .inner;
+            if sign_out {
+                *self = Self {
+                    client_id_input: std::mem::take(&mut self.client_id_input),
+                    favorite_input: std::mem::take(&mut self.favorite_input),
+                    ..Self::default()
+                };
+            }
+        } else if self.login.is_some() {
+            if let Some((code, url)) = &self.activation {
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to("Open Twitch to sign in", url);
+                    ui.label(format!("Code: {code}"));
+                    if ui.small_button("Copy").clicked() {
+                        ctx.copy_text(code.clone());
+                    }
+                });
+            } else {
+                ui.label("Getting a sign-in code…");
+            }
+            if ui.small_button("Cancel").clicked() {
+                self.login = None;
+                self.login_cancel = None;
+                self.activation = None;
+            }
+        } else {
+            let client_id = account::client_id();
+            if client_id.is_none() {
+                egui::CollapsingHeader::new("Set up Twitch sign-in")
+                    .default_open(show_setup)
+                    .show(ui, |ui| {
+                        ui.label(
+                        "This build needs a public Twitch app Client ID. Do not enter a secret.",
+                    );
+                        ui.hyperlink_to(
+                            "Twitch Developer Console",
+                            "https://dev.twitch.tv/console/apps",
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.client_id_input)
+                                .hint_text("Public Twitch app Client ID"),
+                        );
+                    });
+            }
+            let id = client_id.as_deref().unwrap_or(self.client_id_input.trim());
+            let ready = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
+            if ui
+                .add_enabled(ready, egui::Button::new("Sign in with Twitch"))
+                .clicked()
+            {
+                let id = id.to_owned();
+                let (tx, rx) = mpsc::channel();
+                let (proof, cancelled) = mpsc::channel::<()>();
+                self.login = Some(rx);
+                self.login_cancel = Some(proof);
+                self.login_error = None;
+                std::thread::spawn(move || {
+                    let result = account::begin(&id).and_then(|device| {
+                        tx.send(LoginUpdate::Code {
+                            code: device.code.clone(),
+                            url: device.url.clone(),
+                        })
+                        .map_err(|_| "Twitch sign-in cancelled.".to_owned())?;
+                        account::finish(&id, device, || {
+                            cancelled.try_recv() != Err(TryRecvError::Empty)
+                        })
+                    });
+                    let _ = tx.send(LoginUpdate::Finished(result));
+                });
+                ctx.request_repaint();
+            }
+        }
+        if let Some(err) = &self.login_error {
+            ui.colored_label(theme::WARN, err);
+        }
+    }
+
+    fn compose(&mut self, ui: &mut egui::Ui, channel: &str) {
+        let Some(account) = self.account.clone() else {
+            ui.label(
+                egui::RichText::new("Sign in to send a message")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            self.account_controls(ui, false);
+            return;
+        };
+        ui.label(
+            egui::RichText::new(format!("Chatting as {}", account.login))
+                .small()
+                .color(theme::MUTED),
+        );
+        let draft = self.drafts.entry(channel.to_owned()).or_default();
+        let editable = !self
+            .send
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == channel);
+        let submit = ui
+            .horizontal(|ui| {
+                let edit = ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(draft)
+                        .id_salt(("twitch-chat-draft", channel))
+                        .hint_text("Send a message")
+                        .char_limit(500)
+                        .desired_width((ui.available_width() - 90.0).max(80.0)),
+                );
+                let ready = self.send.is_none() && !draft.trim().is_empty();
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let send =
+                    ui.add_enabled(ready, theme::primary("Send")).clicked() || (ready && enter);
+                if send && enter {
+                    edit.request_focus();
+                }
+                send
+            })
+            .inner;
+        if submit {
+            let text = draft.clone();
+            let name = channel.to_owned();
+            let (tx, rx) = mpsc::channel();
+            self.send = Some((name.clone(), rx));
+            self.send_error = None;
+            std::thread::spawn(move || {
+                let _ = tx.send(account.send(&name, &text));
+            });
+            ui.ctx().request_repaint();
+        }
+        if !editable {
+            ui.label("Sending…");
+        }
+        if let Some((_, err)) = self.send_error.as_ref().filter(|(name, _)| name == channel) {
+            ui.colored_label(theme::WARN, err);
+        }
+    }
+}
+
 pub struct App {
     config: Config,
+    twitch_ui: TwitchUi,
     /// The field under the tab strip, and on the home screen.
     channel_input: String,
     /// What is typed into the grid card's field.
@@ -333,14 +620,13 @@ pub struct App {
     tabs: Vec<Tab>,
     active: Option<usize>,
     /// One lookup at a time, and the tab it belongs to.
-    resolving: Option<(usize, Receiver<(String, Result<Vec<Variant>, String>)>)>,
+    resolving: Option<(usize, StreamLookup)>,
     /// The chats, the most recently used first.
     chats: Vec<Chat>,
-    /// The channel last handed to Chatterino, so asking for the same one again
-    /// does not open a second window on it.
-    chatterino_for: Option<String>,
+    chatterino: chatterino::Sessions,
     /// The strip's plus, and what is typed into it.
     add_open: bool,
+    focus_add: bool,
     add_input: String,
     /// The line under the strip: the last thing that happened.
     message: Option<String>,
@@ -358,14 +644,6 @@ pub struct App {
     debug: bool,
     frames: u64,
     poll_at: Instant,
-    /// When Auto last looked, so it considers a step at most every few seconds.
-    auto_at: Instant,
-    /// When the variant on screen last changed, so a step up needs a while of
-    /// smooth playing behind it rather than one lucky second.
-    auto_since: Instant,
-    /// When the picture last stalled on its buffer, which is Auto's reason to
-    /// step down.
-    stall_at: Option<Instant>,
     last_painted: u64,
     view: View,
     panel: Panel,
@@ -388,6 +666,7 @@ pub struct App {
     confirm_reset: bool,
     /// The second press of "Clear" under the grid's list.
     confirm_clear: bool,
+    confirm_recents: bool,
     /// How the grid was split last frame, so a resize does not flip the
     /// arrangement back and forth around the threshold.
     columns: usize,
@@ -464,6 +743,7 @@ impl App {
             bar_rect: None,
             confirm_reset: false,
             confirm_clear: false,
+            confirm_recents: false,
             columns: 0,
             switch_at: Instant::now(),
             glide_x: 0.0,
@@ -475,6 +755,10 @@ impl App {
             strip_rect: None,
             scroll_strip: None,
             retired: Vec::new(),
+            twitch_ui: TwitchUi {
+                client_id_input: config.twitch_client_id.clone(),
+                ..TwitchUi::default()
+            },
             config,
             channel_input,
             multi_input: String::new(),
@@ -482,8 +766,9 @@ impl App {
             active: None,
             resolving: None,
             chats: Vec::new(),
-            chatterino_for: None,
+            chatterino: chatterino::Sessions::default(),
             add_open: false,
+            focus_add: false,
             add_input: String::new(),
             message: None,
             message_at: Instant::now(),
@@ -497,9 +782,6 @@ impl App {
             debug: std::env::var_os("RUSTICH_DEBUG").is_some(),
             frames: 0,
             poll_at: Instant::now(),
-            auto_at: Instant::now(),
-            auto_since: Instant::now(),
-            stall_at: None,
             last_painted: 0,
         };
 
@@ -646,8 +928,11 @@ impl App {
 
         self.sync_sound();
         self.trim_warm();
-        self.auto_at = Instant::now();
-        self.auto_since = Instant::now();
+        // Auto starts looking at the tab that was picked afresh, but keeps the
+        // variant it already stepped down from.
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.auto.reopened(Instant::now());
+        }
         self.watch_at = Instant::now();
         self.chrome = 1.0;
     }
@@ -671,7 +956,11 @@ impl App {
             }
         }
         if let Some((looking, receiver)) = self.resolving.take() {
-            let looking = if looking > index { looking - 1 } else { looking };
+            let looking = if looking > index {
+                looking - 1
+            } else {
+                looking
+            };
             self.resolving = Some((looking, receiver));
         }
 
@@ -717,6 +1006,7 @@ impl App {
 
         tab.error = None;
         tab.queue = tab.channels.clone().into();
+        tab.auto.reopened(Instant::now());
         self.chrome = 1.0;
         self.lookup_next(index);
     }
@@ -860,7 +1150,7 @@ impl App {
 
         if one_left {
             self.panel = Panel::Chat;
-            self.restart(index, 0, None, false);
+            self.restart(index, 0, Reopen::Default);
         }
 
         if self.active == Some(index) {
@@ -894,7 +1184,12 @@ impl App {
     /// Gives a tab's players back without closing it: it keeps its place in the
     /// strip and starts again when it is picked.
     fn stop_tab(&mut self, index: usize) {
-        if self.resolving.as_ref().map(|(looking, _)| *looking == index) == Some(true) {
+        if self
+            .resolving
+            .as_ref()
+            .map(|(looking, _)| *looking == index)
+            == Some(true)
+        {
             self.resolving = None;
         }
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -982,16 +1277,9 @@ impl App {
         let Some(channel) = self.shown_channel() else {
             return;
         };
-        if self.chatterino_for.as_deref() == Some(channel.as_str()) {
-            self.message(format!("{channel} is already open in Chatterino"));
-            return;
-        }
-
-        match chatterino::open(&channel, &self.config.chatterino_path) {
-            Ok(()) => {
-                self.chatterino_for = Some(channel.clone());
-                self.message(format!("{channel} is open in Chatterino"));
-            }
+        match self.chatterino.open(&channel, &self.config.chatterino_path) {
+            Ok(true) => self.message(format!("opened {channel} in Chatterino")),
+            Ok(false) => self.message(format!("{channel} is already open in Chatterino")),
             Err(err) => self.message(err),
         }
     }
@@ -1003,50 +1291,50 @@ impl App {
         if self.config.chatterino {
             self.chats.clear();
             self.panel = Panel::None;
-            self.chatterino_for = None;
             self.show_chat();
         }
     }
 
     /// Reopens one tile on another variant, keeping its place in the grid.
-    /// `pin` is what the user chose by hand, which later reloads keep; a step
-    /// of Auto quality is not pinned.
-    fn restart(&mut self, tab_index: usize, tile_index: usize, variant: Option<usize>, pin: bool) {
-        let mut note = None;
-        let mut dropped: Vec<Tile> = Vec::new();
-
-        if let Some(tab) = self.tabs.get_mut(tab_index) {
-            let Some(tile) = tab.tiles.get(tile_index) else {
-                return;
-            };
-            let channel = tile.channel.clone();
-            let variants = tile.variants.clone();
-            let pinned = tile.pinned;
-
-            let quality = if tab.grid {
-                multi_quality(self.config.quality, tab.tiles.len())
-            } else {
-                self.config.quality
-            };
-            let Some(index) = variant.or(pinned).or_else(|| quality.pick(&variants)) else {
-                return;
-            };
-
-            match Tile::open(channel.clone(), variants, index, self.config.block_ads) {
-                Ok(mut fresh) => {
-                    fresh.pinned = if pin { Some(index) } else { pinned };
-                    dropped.push(std::mem::replace(&mut tab.tiles[tile_index], fresh));
-                }
-                Err(err) => note = Some(format!("{channel}: {err}")),
+    fn restart(&mut self, tab_index: usize, tile_index: usize, reopen: Reopen) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return false;
+        };
+        let Some(tile) = tab.tiles.get(tile_index) else {
+            return false;
+        };
+        let channel = tile.channel.clone();
+        let quality = if tab.grid {
+            multi_quality(self.config.quality, tab.tiles.len())
+        } else {
+            self.config.quality
+        };
+        let Some(index) = reopen.variant(quality, &tile.variants, tile.pinned, tile.index) else {
+            return false;
+        };
+        match Tile::open(
+            channel.clone(),
+            tile.variants.clone(),
+            index,
+            self.config.block_ads,
+        ) {
+            Ok(mut fresh) => {
+                fresh.pinned = if matches!(reopen, Reopen::Pin(_)) {
+                    Some(index)
+                } else {
+                    tile.pinned
+                };
+                self.retired
+                    .push(std::mem::replace(&mut tab.tiles[tile_index], fresh));
+                tab.auto.reopened(Instant::now());
+                self.sync_sound();
+                true
+            }
+            Err(err) => {
+                self.message(format!("{channel}: {err}"));
+                false
             }
         }
-
-        self.retired.append(&mut dropped);
-
-        if let Some(note) = note {
-            self.message(note);
-        }
-        self.sync_sound();
     }
 
     /// The window's size and place are part of the settings: a player that comes
@@ -1056,6 +1344,9 @@ impl App {
             return;
         }
         let info = ctx.input(|i| i.viewport().clone());
+        if info.maximized == Some(true) || info.minimized == Some(true) {
+            return;
+        }
         // The size is the content's and the place is the window's: they are not
         // the same rectangle, and saving one while restoring the other grows
         // the window by a title bar on every launch.
@@ -1065,7 +1356,7 @@ impl App {
         let position = info.outer_rect.map(|rect| rect.min).unwrap_or(inner.min);
 
         let geometry = [position.x, position.y, inner.width(), inner.height()];
-        let moved = self.config.window.map_or(true, |old| {
+        let moved = self.config.window.is_none_or(|old| {
             (old[0] - geometry[0]).abs() > 1.0
                 || (old[1] - geometry[1]).abs() > 1.0
                 || (old[2] - geometry[2]).abs() > 1.0
@@ -1084,69 +1375,97 @@ impl App {
     /// arrive as fast as the link lets them, not in the shape a big download
     /// has — so the "three times the bitrate" a step up needed never came, and
     /// Auto sat on the 720p it starts at for the whole evening. A picture that
-    /// plays without a rebuffer for a few seconds now takes the next step up,
-    /// and one that stalls gives it back, which is the same signal the person
-    /// watching is going by.
+    /// plays without a rebuffer now takes the next step up, and one that stalls
+    /// gives it back, which is the same signal the person watching is going by.
+    ///
+    /// Every step reopens the player, and a picture that is reopened has to
+    /// fill its buffer again. A version of this counted that fill as a stall,
+    /// stepped down, then had its own step-down buffering counted in turn: the
+    /// picture cut out and came back a quality lower, over and over. So a stall
+    /// has to last, the seconds after a player opens are not read at all, a
+    /// variant that stalled is left alone for a while, and a step up needs a
+    /// stretch of smooth playing behind it rather than one lucky second.
     ///
     /// Only a tab that plays one channel does this, and only when the user has
     /// not picked a variant by hand.
     fn adapt_quality(&mut self) {
-        if self.config.quality != Quality::Auto || self.auto_at.elapsed() < AUTO_SETTLE {
-            return;
-        }
-        self.auto_at = Instant::now();
-
         let Some(index) = self.active else {
             return;
         };
-
-        let next = {
-            let Some(tab) = self.tabs.get(index) else {
-                return;
-            };
-            if tab.grid || tab.tiles.len() != 1 {
-                return;
-            }
-            let Some(tile) = tab.tiles.first() else {
-                return;
-            };
-            if !tile.loaded || tile.pinned.is_some() {
-                return;
-            }
-
-            let current = tile.index;
-            let height = |index: usize| {
-                tile.variants
-                    .get(index)
-                    .and_then(|variant| variant.height)
-                    .unwrap_or(0)
-            };
-
-            let stalled = self
-                .stall_at
-                .map(|at| at.elapsed() < AUTO_STALL)
-                .unwrap_or(false);
-            let heavy = crate::mem::resident() > AUTO_MEMORY_CEILING;
-
-            if stalled || heavy {
-                // A rebuffer is the picture that could not keep up: one step
-                // down, not a drop to the worst there is.
-                step_variant(&tile.variants, current, 1)
-                    .filter(|index| height(*index) < height(current))
-            } else if self.auto_since.elapsed() >= AUTO_GRACE && height(current) < AUTO_HEIGHT {
-                step_variant(&tile.variants, current, -1)
-                    .filter(|index| height(*index) > height(current))
-            } else {
-                None
-            }
+        if self.config.quality != Quality::Auto {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
         };
+        if tab.grid || tab.tiles.len() != 1 {
+            return;
+        }
+        let tile = &tab.tiles[0];
+        if !tile.loaded || tile.paused || tile.ended || tile.pinned.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let current = tile.index;
+        let step = tab
+            .auto
+            .step(now, tile.started, &tile.variants, current, || {
+                crate::mem::resident() > crate::auto::MEMORY_CEILING
+            });
+        if let Some(variant) = step {
+            if self.restart(index, 0, Reopen::Auto(variant)) && variant > current {
+                self.tabs[index].auto.stepped_down(current, now);
+            }
+        }
+    }
 
-        if let Some(variant) = next {
-            // One stall is one step down: the next one has to happen before
-            // Auto takes another.
-            self.stall_at = None;
-            self.auto_since = Instant::now();
-            self.restart(index, 0, Some(variant), false);
+    /// The live edge of the picture that is showing.
+    ///
+    /// A stream that stalls for a second and plays on from where it stopped
+    /// stays that second behind for as long as it is left alone, which is the
+    /// sort of lag nobody notices until a goal is spoiled by chat. Where the
+    /// edge is, mpv knows (`Player::seek_live`); this decides only whether the
+    /// picture is far enough behind to be worth the jump.
+    fn go_live(&mut self) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let focus = tab.focus;
+        let Some(tile) = tab.tiles.get_mut(focus) else {
+            return;
+        };
+        if !tile.loaded {
+            return;
+        }
+
+        // A paused picture is behind by definition: playing it while seeking
+        // would leave it behind again.
+        if tile.paused {
+            tile.player.set_paused(false);
+            tile.paused = false;
+        }
+
+        let at_edge = tile.player.live_lag().map(|lag| lag <= LIVE_GAP);
+        if at_edge == Some(true) {
+            self.message("already at the live edge");
+            return;
+        }
+
+        if tile.player.seek_live() {
+            // A jump is not smooth playing: Auto waits out its grace again
+            // before it considers a step up.
+            tab.auto.reopened(Instant::now());
+            self.message("jumped to the live edge");
+            return;
+        }
+
+        // mpv would not seek: reopening the stream is the other way to the
+        // edge, at the cost of its buffer.
+        if self.restart(index, focus, Reopen::Keep) {
+            self.message("reopened at the live edge");
         }
     }
 
@@ -1163,6 +1482,8 @@ impl App {
     #[cfg(windows)]
     fn windows_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         if !on {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
@@ -1186,7 +1507,12 @@ impl App {
 
         let position = info.outer_rect.map(|rect| rect.min);
         let beside = position
-            .map(|position| position.x < 0.0 || position.y < 0.0 || position.x >= monitor.x || position.y >= monitor.y)
+            .map(|position| {
+                position.x < 0.0
+                    || position.y < 0.0
+                    || position.x >= monitor.x
+                    || position.y >= monitor.y
+            })
             .unwrap_or(false);
         if beside {
             // Another monitor: only the one whose corner is known is measured.
@@ -1196,6 +1522,7 @@ impl App {
 
         self.window_before_full = Some((info.inner_rect.map(|rect| rect.size()), position));
 
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
         // Above the taskbar, rather than under it.
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -1214,6 +1541,8 @@ impl App {
         // were asked for has been painted by now, so nothing is still holding a
         // paint callback for them.
         self.retired.clear();
+        self.chatterino.reap();
+        self.twitch_ui.tick(ctx, &self.config.favorites);
 
         self.remember_window(ctx);
 
@@ -1288,10 +1617,15 @@ impl App {
 
         self.stats.save_if_due();
 
-        if self.dirty && self.last_save.elapsed() > Duration::from_millis(700) {
-            self.config.save();
-            self.dirty = false;
-            self.last_save = Instant::now();
+        if self.dirty {
+            let wait = Duration::from_millis(700).saturating_sub(self.last_save.elapsed());
+            if wait.is_zero() {
+                self.config.save();
+                self.dirty = false;
+                self.last_save = Instant::now();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
         }
 
         // Every chat runs, drawn or not, so a tab you come back to has its
@@ -1355,9 +1689,7 @@ impl App {
                         tile.player.use_own_window();
                         let _ = tile.player.load(&tile.url);
                         tile.loaded = true;
-                        notes.push(format!(
-                            "the video is playing in mpv's own window ({err})"
-                        ));
+                        notes.push(format!("the video is playing in mpv's own window ({err})"));
                     } else {
                         failed.push((tab_index, tile_index));
                     }
@@ -1407,21 +1739,24 @@ impl App {
                 for tile in tab.tiles.iter_mut() {
                     tile.paused = tile.player.flag("pause").unwrap_or(tile.paused);
                     tile.stalled = tile.player.flag("paused-for-cache").unwrap_or(false);
-                    tile.buffering = tile.stalled
-                        || tile.player.flag("core-idle").unwrap_or(false);
+                    tile.buffering = tile.stalled || tile.player.flag("core-idle").unwrap_or(false);
                     tile.ended = tile.player.flag("eof-reached").unwrap_or(false);
                 }
             }
 
             // A rebuffer on the picture that is showing, and only while it is
             // playing: a paused picture fetches nothing, so it is not the
-            // buffer's fault.
-            if let Some(tab) = self.active.and_then(|index| self.tabs.get(index)) {
-                if let Some(tile) = tab.tiles.get(tab.focus) {
-                    if tile.stalled && !tile.paused {
-                        self.stall_at = Some(Instant::now());
-                    }
-                }
+            // buffer's fault. One sample is not a rebuffer either — mpv drops
+            // `paused-for-cache` while it tops up between segments — so the
+            // stall has to last, and a player still filling its first buffer
+            // is not read at all.
+            if let Some(tile) = self.tabs[active].tiles.first() {
+                let started = tile.started;
+                let playing = tile.loaded && !tile.paused && !tile.ended;
+                let stalled = tile.stalled;
+                self.tabs[active]
+                    .auto
+                    .observe(self.poll_at, started, playing, stalled);
             }
         }
 
@@ -1465,7 +1800,7 @@ impl App {
 
         if self.debug {
             self.frames += 1;
-            if self.frames % 60 == 0 {
+            if self.frames.is_multiple_of(60) {
                 if let Some(tab) = self.tabs.get(active) {
                     if let Some(tile) = tab.tiles.get(tab.focus) {
                         let watched: u64 = self
@@ -1510,11 +1845,19 @@ impl App {
             Action::Open(input) => self.open_tab(input),
             Action::OpenGrid(channels) => self.open_grid(channels),
             Action::Activate(index) => self.activate(index),
+            Action::Home => {
+                self.view = View::Watch;
+                self.active = None;
+                self.add_open = false;
+                self.watch_at = Instant::now();
+                self.sync_sound();
+            }
             Action::CloseTab(index) => self.close_tab(index),
             Action::Start(index) => self.start_tab(index),
             Action::Add => {
                 self.add_open = !self.add_open;
                 if self.add_open {
+                    self.focus_add = true;
                     self.add_input.clear();
                 }
             }
@@ -1524,6 +1867,7 @@ impl App {
                     self.message("stopped; pick the tab to start it again");
                 }
             }
+            Action::GoLive => self.go_live(),
             Action::TogglePause => {
                 if let Some(index) = self.active {
                     if let Some(tab) = self.tabs.get_mut(index) {
@@ -1556,19 +1900,19 @@ impl App {
             Action::SwitchVariant(variant) => {
                 if let Some(index) = self.active {
                     let focus = self.tabs.get(index).map(|tab| tab.focus).unwrap_or(0);
-                    self.restart(index, focus, Some(variant), true);
+                    self.restart(index, focus, Reopen::Pin(variant));
                 }
             }
             Action::Next(forward) => {
                 if self.tabs.is_empty() {
                     return;
                 }
-                let current = self.active.unwrap_or(0);
                 let count = self.tabs.len();
-                let next = if forward {
-                    (current + 1) % count
-                } else {
-                    (current + count - 1) % count
+                let next = match (self.active, forward) {
+                    (Some(current), true) => (current + 1) % count,
+                    (Some(current), false) => (current + count - 1) % count,
+                    (None, true) => 0,
+                    (None, false) => count - 1,
                 };
                 self.activate(next);
             }
@@ -1616,14 +1960,11 @@ impl App {
                         .unwrap_or(egui::vec2(1040.0, 660.0));
                     self.window_before_pip = Some((size, info.outer_rect.map(|rect| rect.min)));
 
-                    // The window has no title bar at all now, so there is
-                    // nothing to take away for picture-in-picture.
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,
                     ));
                     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(PIP_MIN));
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PIP_SIZE));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pip_corner(&info)));
                 } else {
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::Normal,
@@ -1660,7 +2001,7 @@ impl App {
                         if let Some(tile) = self.tabs[tab_index].tiles.get_mut(tile_index) {
                             tile.pinned = None;
                         }
-                        self.restart(tab_index, tile_index, None, false);
+                        self.restart(tab_index, tile_index, Reopen::Default);
                     }
                 }
             }
@@ -1671,6 +2012,19 @@ impl App {
                     for tile in &tab.tiles {
                         tile.proxy.set_strip_ads(strip);
                     }
+                }
+            }
+            Action::ToggleFavorite(input) => {
+                if let Some(channel) = normalize_channel(&input).filter(|name| name.len() <= 25) {
+                    if self.config.favorites.contains(&channel) {
+                        self.config.favorites.retain(|name| name != &channel);
+                    } else {
+                        self.config.favorites.push(channel);
+                    }
+                    self.twitch_ui.refresh_at = None;
+                    self.dirty = true;
+                } else {
+                    self.message("Enter a Twitch channel name or link.");
                 }
             }
             Action::ForgetEverything => {
@@ -1755,13 +2109,13 @@ impl App {
                         }
                     }
                     // A grid of one is a channel again: back to the full quality.
-                    self.restart(index, 0, None, false);
+                    self.restart(index, 0, Reopen::Default);
                     self.write_tabs();
                 }
             }
             Action::ReloadTile(tile) => {
                 if let Some(index) = self.active {
-                    self.restart(index, tile, None, false);
+                    self.restart(index, tile, Reopen::Keep);
                 }
             }
         }
@@ -1770,7 +2124,7 @@ impl App {
     /// Watch time: a range, a bar chart of it, and the channels in it. Shown in
     /// the right column, on the player or on the home screen.
     fn stats_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for range in stats::Range::ALL {
                 if ui
@@ -1786,6 +2140,11 @@ impl App {
         ui.add_space(10.0);
         let buckets = self.stats.buckets(self.stats_range);
         stats_chart(ui, self.stats_range.unit(), &buckets);
+        ui.collapsing("Watch time by period", |ui| {
+            for (period, millis) in &buckets {
+                ui.label(format!("{period}: {}", stats::format_duration(*millis)));
+            }
+        });
 
         ui.add_space(10.0);
         ui.label(
@@ -1802,30 +2161,20 @@ impl App {
         if rows.is_empty() {
             ui.label(egui::RichText::new("Nothing watched in this range.").color(theme::MUTED));
         } else {
-            egui::Grid::new("rustich-stats")
-                .num_columns(3)
-                .spacing([16.0, 8.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for (channel, millis) in &rows {
-                        ui.label(egui::RichText::new(channel).strong());
-                        ui.label(stats::format_duration(*millis));
-                        if ui
-                            .small_button("Open")
-                            .on_hover_text("open it as its own tab")
-                            .clicked()
-                        {
-                            *action = Some(Action::Open(channel.clone()));
-                        }
-                        ui.end_row();
+            for (channel, millis) in &rows {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(channel).on_hover_text("Open channel").clicked() {
+                        *action = Some(Action::Open(channel.clone()));
                     }
+                    ui.label(stats::format_duration(*millis));
                 });
+            }
         }
 
         // Deleting a record that cannot be rebuilt asks twice.
         ui.add_space(10.0);
         if self.confirm_reset {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Delete all watch time?").color(theme::DANGER));
                 if ui.small_button("Delete").clicked() {
                     self.confirm_reset = false;
@@ -1852,169 +2201,157 @@ impl App {
         );
     }
 
-    /// Settings, in the right column on the player and in a card on the home
-    /// screen. One grid per section, all with the same two columns, so the rows
-    /// line up.
+    /// Shared settings form for Home and the narrow player sidebar.
     fn settings_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         theme::section(ui, "PLAYBACK");
-        egui::Grid::new("rustich-settings-playback")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                theme::setting(ui, "Quality", |ui| {
-                    let mut chosen = self.config.quality;
-                    egui::ComboBox::from_id_salt("settings-quality")
-                        .selected_text(chosen.label())
-                        .width(140.0)
-                        .show_ui(ui, |ui| {
-                            for quality in Quality::ALL {
-                                ui.selectable_value(&mut chosen, quality, quality.label());
-                            }
-                        });
-                    if chosen != self.config.quality {
-                        *action = Some(Action::Quality(chosen));
-                    }
-                });
-
-                theme::setting(ui, "Ads", |ui| {
-                    if ui
-                        .checkbox(&mut self.config.block_ads, "Skip ad breaks")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Takes effect when the stream reloads")
-                        .changed()
-                    {
-                        *action = Some(Action::BlockAds(self.config.block_ads));
-                    }
-                });
-
-                theme::setting(ui, "Volume", |ui| {
-                    ui.spacing_mut().slider_width = 130.0;
-                    if ui
-                        .add(egui::Slider::new(&mut self.config.volume, 0.0..=100.0).suffix("%"))
-                        .changed()
-                    {
-                        self.dirty = true;
-                        self.sync_sound();
-                    }
-                });
-            });
-
-        theme::section(ui, "WINDOW");
-        egui::Grid::new("rustich-settings-window")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                theme::setting(ui, "Tabs", |ui| {
-                    if ui
-                        .checkbox(&mut self.config.hide_tabs, "Hide when the pointer is away")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(
-                            "The strip comes back when the pointer reaches the top of the window",
-                        )
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-            });
-
-        theme::section(ui, "CHAT");
-        egui::Grid::new("rustich-settings-chat")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                theme::setting(ui, "Chat", |ui| {
-                    if ui
-                        .checkbox(&mut self.config.chatterino, "Use Chatterino")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("C opens the chat in its own window instead of this column")
-                        .changed()
-                    {
-                        self.dirty = true;
-                        *action = Some(Action::Chatterino);
-                    }
-                });
-
-                theme::setting(ui, "Path", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.config.chatterino_path)
-                                .hint_text("chatterino.exe, if it is elsewhere")
-                                .desired_width(180.0),
-                        )
-                        .on_hover_text(
-                            "Its installer puts nothing on the PATH; leave this empty \
-                             unless it was installed somewhere else",
-                        )
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-
-                theme::setting(ui, "Emotes", |ui| {
-                    if ui
-                        .checkbox(&mut self.config.animate_emotes, "Animate them")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("7TV and BTTV emotes move instead of holding still")
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-
-                theme::setting(ui, "New lines", |ui| {
-                    if ui
-                        .checkbox(&mut self.config.animate_messages, "Fade in")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-            });
-
-        theme::section(ui, "ACCOUNT");
-        egui::Grid::new("rustich-settings-account")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                theme::setting(ui, "Token", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.config.auth)
-                                .password(true)
-                                .hint_text("Twitch OAuth token, optional")
-                                .desired_width(180.0),
-                        )
-                        .on_hover_text("Turbo and subscribers are served fewer ads by Twitch itself")
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-            });
-
-        theme::section(ui, "UPDATES");
-        egui::Grid::new("rustich-settings-updates")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                theme::setting(ui, "On launch", |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(&mut self.config.auto_update, "Check for updates")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                        if ui.small_button("Check now").clicked() {
-                            *action = Some(Action::CheckUpdates);
+        ui.scope(|ui| {
+            theme::setting(ui, "Quality", |ui| {
+                let mut chosen = self.config.quality;
+                egui::ComboBox::from_id_salt("settings-quality")
+                    .selected_text(chosen.label())
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for quality in Quality::ALL {
+                            ui.selectable_value(&mut chosen, quality, quality.label());
                         }
                     });
+                if chosen != self.config.quality {
+                    *action = Some(Action::Quality(chosen));
+                }
+            });
+
+            theme::setting(ui, "Ads", |ui| {
+                if ui
+                    .checkbox(&mut self.config.block_ads, "Skip ad breaks")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Takes effect when the stream reloads")
+                    .changed()
+                {
+                    *action = Some(Action::BlockAds(self.config.block_ads));
+                }
+            });
+
+            theme::setting(ui, "Volume", |ui| {
+                ui.spacing_mut().slider_width = 130.0;
+                if ui
+                    .add(egui::Slider::new(&mut self.config.volume, 0.0..=100.0).suffix("%"))
+                    .changed()
+                {
+                    self.dirty = true;
+                    self.sync_sound();
+                }
+            });
+        });
+
+        theme::section(ui, "WINDOW");
+        ui.scope(|ui| {
+            theme::setting(ui, "Tabs", |ui| {
+                if ui
+                    .checkbox(&mut self.config.hide_tabs, "Hide tabs in fullscreen")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Only hides tabs in fullscreen. Move the pointer to the top to show them.",
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+        });
+
+        theme::section(ui, "CHAT");
+        ui.scope(|ui| {
+            theme::setting(ui, "Chat", |ui| {
+                if ui
+                    .checkbox(&mut self.config.chatterino, "Use Chatterino")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("C opens the chat in its own window instead of this column")
+                    .changed()
+                {
+                    self.dirty = true;
+                    *action = Some(Action::Chatterino);
+                }
+            });
+
+            theme::setting(ui, "Path", |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.config.chatterino_path)
+                            .hint_text("chatterino.exe, if it is elsewhere")
+                            .desired_width(180.0),
+                    )
+                    .on_hover_text(
+                        "Its installer puts nothing on the PATH; leave this empty \
+                             unless it was installed somewhere else",
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+
+            theme::setting(ui, "Emotes", |ui| {
+                if ui
+                    .checkbox(&mut self.config.animate_emotes, "Animate them")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("7TV and BTTV emotes move instead of holding still")
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+
+            theme::setting(ui, "New lines", |ui| {
+                if ui
+                    .checkbox(&mut self.config.animate_messages, "Fade in")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+        });
+
+        theme::section(ui, "ACCOUNT");
+        self.twitch_ui.account_controls(ui, true);
+        ui.scope(|ui| {
+            theme::setting(ui, "Playback token", |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.config.auth)
+                            .password(true)
+                            .hint_text("Twitch OAuth token, optional")
+                            .desired_width(180.0),
+                    )
+                    .on_hover_text("Turbo and subscribers are served fewer ads by Twitch itself")
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+        });
+
+        if let Some(notice) = self.config.auth_storage_notice() {
+            ui.label(egui::RichText::new(notice).color(theme::WARN));
+        }
+
+        theme::section(ui, "UPDATES");
+        ui.scope(|ui| {
+            theme::setting(ui, "Updates", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.config.auto_update, "Check for updates")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                    if ui.small_button("Check now").clicked() {
+                        *action = Some(Action::CheckUpdates);
+                    }
                 });
             });
+        });
 
         ui.add_space(6.0);
         ui.label(
@@ -2031,7 +2368,7 @@ impl App {
             .unwrap_or(false);
         if newer {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if self
                     .release
                     .as_ref()
@@ -2077,6 +2414,10 @@ impl App {
         let recently = self.strip_at.elapsed() < STRIP_HOLD;
 
         let target = if !self.config.hide_tabs
+            || !self.fullscreen
+            || self.active.is_none()
+            || ctx.egui_wants_keyboard_input()
+            || egui::Popup::is_any_open(ctx)
             || near_top
             || holding
             || recently
@@ -2125,7 +2466,17 @@ impl App {
                         let mut showing: Option<egui::Rect> = None;
 
                         ui.horizontal(|ui| {
-                            let room = (ui.available_width() - 74.0).max(80.0);
+                            if ui
+                                .add_enabled(self.active.is_some(), egui::Button::new("Home"))
+                                .on_hover_text("Show Home without closing your tabs")
+                                .clicked()
+                            {
+                                *action = Some(Action::Home);
+                            }
+                            if ui.button("New tab").clicked() {
+                                *action = Some(Action::Add);
+                            }
+                            let room = ui.available_width().max(1.0);
                             egui::ScrollArea::horizontal()
                                 .id_salt("rustich-tab-scroll")
                                 .max_width(room)
@@ -2133,76 +2484,12 @@ impl App {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         for index in 0..self.tabs.len() {
-                                            if let Some(rect) =
-                                                self.tab_button(ui, index, action)
-                                            {
+                                            if let Some(rect) = self.tab_button(ui, index, action) {
                                                 showing = Some(rect);
                                             }
                                         }
                                     });
                                 });
-
-                            let plus = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("+").size(16.0).color(theme::MUTED),
-                                )
-                                .frame(false),
-                            );
-                            if plus.on_hover_text("open a channel as a tab").clicked() {
-                                *action = Some(Action::Add);
-                            }
-
-                            // The empty part of the strip is what moves the
-                            // window now that there is no title bar to grab. A
-                            // double click makes it big, the way a title bar did.
-                            let grab = ui.allocate_response(
-                                egui::vec2((ui.available_width() - 30.0).max(4.0), 24.0),
-                                egui::Sense::click_and_drag(),
-                            );
-                            if grab.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                            }
-                            if grab.double_clicked() {
-                                let maximized = ui
-                                    .ctx()
-                                    .input(|i| i.viewport().maximized)
-                                    .unwrap_or(false);
-                                ui.ctx().send_viewport_cmd(
-                                    egui::ViewportCommand::Maximized(!maximized),
-                                );
-                            } else if grab.drag_started() {
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
-
-                            // Minimize, maximize and close live here now that
-                            // the title bar's own buttons are gone: a window
-                            // with no way to close it is not a window.
-                            ui.menu_button("⋯", |ui| {
-                                if ui.button("Minimize").clicked() {
-                                    ui.ctx().send_viewport_cmd(
-                                        egui::ViewportCommand::Minimized(true),
-                                    );
-                                    ui.close();
-                                }
-                                let maximized = ui
-                                    .ctx()
-                                    .input(|i| i.viewport().maximized)
-                                    .unwrap_or(false);
-                                if ui
-                                    .button(if maximized { "Restore" } else { "Maximize" })
-                                    .clicked()
-                                {
-                                    ui.ctx().send_viewport_cmd(
-                                        egui::ViewportCommand::Maximized(!maximized),
-                                    );
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Close the window").clicked() {
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                                    ui.close();
-                                }
-                            });
                         });
 
                         // The accent line under the tab that is showing glides
@@ -2224,7 +2511,7 @@ impl App {
                                 ui.ctx().request_repaint();
                             }
 
-                            ui.painter().rect_filled(
+                            ui.painter().with_clip_rect(ui.clip_rect()).rect_filled(
                                 egui::Rect::from_min_size(
                                     egui::pos2(self.glide_x, target.bottom() + 1.0),
                                     egui::vec2(self.glide_w.max(8.0), 2.0),
@@ -2239,9 +2526,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(egui::RichText::new("·").color(theme::WARN));
-                                ui.label(
-                                    egui::RichText::new(message).small().color(theme::MUTED),
-                                );
+                                ui.label(egui::RichText::new(message).small().color(theme::MUTED));
                             });
                         }
                     });
@@ -2281,17 +2566,16 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 4.0, state);
 
                     let label = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&title).color(if selected {
-                                theme::TEXT
-                            } else {
-                                theme::MUTED
-                            }),
-                        )
+                        egui::Label::new(egui::RichText::new(&title).color(if selected {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        }))
                         .truncate()
                         .sense(egui::Sense::click()),
                     );
@@ -2303,13 +2587,7 @@ impl App {
                     }
 
                     if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("×").color(theme::FAINT),
-                            )
-                            .frame(false)
-                            .small(),
-                        )
+                        .add(egui::Button::new("Close"))
                         .on_hover_text("close this tab")
                         .clicked()
                     {
@@ -2379,6 +2657,9 @@ impl App {
                             .hint_text("channel or twitch.tv/channel")
                             .desired_width(f32::INFINITY),
                     );
+                    if std::mem::take(&mut self.focus_add) {
+                        edit.request_focus();
+                    }
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                     ui.horizontal(|ui| {
@@ -2397,13 +2678,19 @@ impl App {
                 });
             });
 
-        if open {
-            *action = Some(Action::Open(self.add_input.clone()));
-            close = true;
-        } else if add {
-            *action = Some(Action::AddTile(self.add_input.clone()));
-            close = true;
+        if open || add {
+            if let Some(name) = normalize_channel(&self.add_input) {
+                *action = Some(if open {
+                    Action::Open(name)
+                } else {
+                    Action::AddTile(name)
+                });
+                close = true;
+            } else {
+                self.message("Enter a Twitch channel name or link.");
+            }
         }
+        close |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if close {
             self.add_open = false;
         }
@@ -2423,10 +2710,9 @@ impl App {
                         // The strip floats over the top of the window, so the
                         // heading steps down while it is there rather than
                         // sitting behind it.
-                        ui.add_space(24.0 + TAB_HEIGHT * self.strip);
+                        ui.add_space(self.strip_rect.map_or(24.0, |rect| rect.height() + 12.0));
 
-                        // A wide window puts the settings beside the channel
-                        // list instead of leaving the sides of the screen empty.
+                        // Keep the main actions in one centered column.
                         let available = ui.available_width();
                         let wide = available >= 900.0;
                         let width = if wide {
@@ -2445,27 +2731,14 @@ impl App {
 
                                 match self.view {
                                     View::Stats => {
-                                        theme::card().show(ui, |ui| {
-                                            self.stats_panel(ui, action)
-                                        });
+                                        theme::card().show(ui, |ui| self.stats_panel(ui, action));
                                     }
-                                    View::Watch if wide => {
-                                        ui.horizontal_top(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.set_width(420.0);
-                                                self.channel_screen(ui, action);
-                                            });
-                                            ui.add_space(16.0);
-                                            ui.vertical(|ui| {
-                                                ui.set_width(324.0);
-                                                self.settings_card(ui, action);
-                                            });
-                                        });
-                                    }
+                                    View::Settings => self.settings_card(ui, action),
                                     View::Watch => {
+                                        self.open_channel_field(ui, action);
+                                        ui.add_space(12.0);
+                                        self.following_screen(ui, action);
                                         self.channel_screen(ui, action);
-                                        ui.add_space(16.0);
-                                        self.settings_card(ui, action);
                                     }
                                 }
                             });
@@ -2475,60 +2748,37 @@ impl App {
             });
     }
 
-    /// The top of the home column: the name, its version, and the two views.
+    /// The top of the home column: the name and the three views.
     fn header(&mut self, ui: &mut egui::Ui) {
         egui::Sides::new().show(
             ui,
             |ui| {
-                ui.label(
-                    egui::RichText::new("Rustich")
-                        .size(theme::TITLE)
-                        .strong(),
-                );
-                ui.label(
-                    egui::RichText::new(update::current())
-                        .small()
-                        .color(theme::FAINT),
-                );
+                ui.label(egui::RichText::new("Rustich").size(theme::TITLE).strong());
             },
             |ui| {
-                // The two screens, as one group instead of two loose words.
-                theme::overlay().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if ui
-                            .selectable_label(self.view == View::Watch, "Watch")
-                            .clicked()
-                        {
-                            self.view = View::Watch;
-                        }
-                        if ui
-                            .selectable_label(self.view == View::Stats, "Stats")
-                            .clicked()
-                        {
-                            self.view = View::Stats;
-                        }
-                    });
-                });
+                for (view, title) in [
+                    (View::Settings, "Settings"),
+                    (View::Stats, "Stats"),
+                    (View::Watch, "Watch"),
+                ] {
+                    if ui.selectable_label(self.view == view, title).clicked() {
+                        self.view = view;
+                    }
+                }
             },
         );
     }
 
-    /// The channel field, what came back from the last one, and the recents.
-    fn channel_screen(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+    fn open_channel_field(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         let mut submit = false;
         theme::card().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Open a channel")
-                    .small()
-                    .color(theme::FAINT),
-            );
+            ui.label(egui::RichText::new("Open a channel").size(20.0).strong());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.channel_input)
                         .hint_text("channel or twitch.tv/channel")
-                        .desired_width((ui.available_width() - 108.0).max(120.0)),
+                        .desired_width((ui.available_width() - 80.0).max(120.0)),
                 );
                 if edit.changed() {
                     self.dirty = true;
@@ -2546,57 +2796,40 @@ impl App {
         if submit {
             *action = Some(Action::Open(self.channel_input.clone()));
         }
+    }
 
+    fn channel_screen(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         let recents = self.config.recents.clone();
         if !recents.is_empty() {
             ui.add_space(18.0);
-            egui::Sides::new().show(
-                ui,
-                |ui| {
-                    ui.label(egui::RichText::new("Recent").small().color(theme::FAINT));
-                },
-                |ui| {
-                    if ui
-                        .small_button("Clear")
-                        .on_hover_text("forget the recent channels")
-                        .clicked()
-                    {
-                        *action = Some(Action::ForgetEverything);
+            ui.heading("Recent channels");
+            ui.horizontal_wrapped(|ui| {
+                for name in &recents {
+                    if ui.button(name).clicked() {
+                        *action = Some(Action::Open(name.clone()));
                     }
-                },
-            );
-            ui.add_space(4.0);
-
-            let mut open = None;
-            let mut forget = None;
-            for name in recents {
-                egui::Sides::new().show(
-                    ui,
-                    |ui| {
-                        if ui
-                            .add(egui::Button::new(name.as_str()).fill(theme::CARD))
-                            .clicked()
-                        {
-                            open = Some(name.clone());
+                }
+            });
+            ui.collapsing("Manage recent channels", |ui| {
+                for name in &recents {
+                    if ui.button(format!("Remove {name}")).clicked() {
+                        *action = Some(Action::Forget(name.clone()));
+                    }
+                }
+                if self.confirm_recents {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Confirm clear history").clicked() {
+                            *action = Some(Action::ForgetEverything);
+                            self.confirm_recents = false;
                         }
-                    },
-                    |ui| {
-                        if ui
-                            .small_button("Remove")
-                            .on_hover_text("forget this channel")
-                            .clicked()
-                        {
-                            forget = Some(name.clone());
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_recents = false;
                         }
-                    },
-                );
-            }
-            if let Some(name) = open {
-                *action = Some(Action::Open(name));
-            }
-            if let Some(name) = forget {
-                *action = Some(Action::Forget(name));
-            }
+                    });
+                } else if ui.button("Clear history").clicked() {
+                    self.confirm_recents = true;
+                }
+            });
         }
 
         ui.add_space(16.0);
@@ -2605,6 +2838,132 @@ impl App {
 
     /// The channels a grid would open, four at most: picked from the recents in
     /// a click each, or typed in, and started with one button.
+    fn following_screen(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        theme::card().show(ui, |ui| {
+            ui.heading("Live now");
+            ui.label(
+                egui::RichText::new("Your Twitch follows and Rustich favorites")
+                    .color(theme::MUTED),
+            );
+            if self.twitch_ui.account.is_none() {
+                self.twitch_ui.account_controls(ui, true);
+            }
+            let favorite = &mut self.twitch_ui.favorite_input;
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(favorite)
+                        .hint_text("Channel name or Twitch link")
+                        .desired_width((ui.available_width() - 130.0).max(80.0)),
+                );
+                let ready = normalize_channel(favorite)
+                    .is_some_and(|name| name.len() <= 25 && !self.config.favorites.contains(&name));
+                if ui
+                    .add_enabled(ready, egui::Button::new("Add favorite"))
+                    .clicked()
+                    || (ready && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    *action = Some(Action::ToggleFavorite(std::mem::take(favorite)));
+                }
+            });
+
+            if let Some(err) = &self.twitch_ui.channels_error {
+                ui.colored_label(theme::WARN, err);
+                if !self.twitch_ui.channels.is_empty() {
+                    ui.label("Showing the last known status.");
+                }
+            }
+            if self.twitch_ui.account.is_some() {
+                let checking = self.twitch_ui.channels_rx.is_some();
+                if ui
+                    .add_enabled(
+                        !checking,
+                        egui::Button::new(if checking {
+                            "Checking…"
+                        } else {
+                            "Refresh status"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.twitch_ui.refresh_at = None;
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.label("Sign in to see who's live.");
+            }
+
+            let mut rows = Vec::new();
+            for channel in &self.twitch_ui.channels {
+                let pinned = self.config.favorites.contains(&channel.login);
+                if pinned || channel.followed {
+                    let live = channel.live;
+                    rows.push((channel.login.as_str(), live, pinned));
+                }
+            }
+            for favorite in &self.config.favorites {
+                if !rows.iter().any(|(name, _, _)| name == favorite) {
+                    rows.push((favorite.as_str(), None, true));
+                }
+            }
+            rows.sort_by_key(|(name, live, pinned)| (*live != Some(true), !pinned, *name));
+            let live_count = rows
+                .iter()
+                .take_while(|(_, live, _)| *live == Some(true))
+                .count();
+            if live_count == 0
+                && self.twitch_ui.account.is_some()
+                && self.twitch_ui.channels_rx.is_none()
+                && self.twitch_ui.channels_error.is_none()
+            {
+                ui.label("None of your channels are live.");
+            }
+            let mut draw_row =
+                |ui: &mut egui::Ui, (name, live, pinned): (&str, Option<bool>, bool)| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(name).clicked() {
+                            *action = Some(Action::Open(name.to_owned()));
+                        }
+                        let (status, color) = match live {
+                            Some(true) => ("Live", theme::LIVE),
+                            Some(false) => ("Offline", theme::MUTED),
+                            None => ("Status unknown", theme::MUTED),
+                        };
+                        ui.colored_label(color, status);
+                        ui.menu_button("Channel actions", |ui| {
+                            if ui
+                                .button(if pinned {
+                                    "Remove favorite"
+                                } else {
+                                    "Save as favorite"
+                                })
+                                .clicked()
+                            {
+                                *action = Some(Action::ToggleFavorite(name.to_owned()));
+                                ui.close();
+                            }
+                            ui.hyperlink_to(
+                                "Follow or unfollow on Twitch",
+                                format!("https://www.twitch.tv/{name}"),
+                            );
+                        });
+                    });
+                };
+            for &row in &rows[..live_count] {
+                draw_row(ui, row);
+            }
+            if live_count < rows.len() {
+                ui.collapsing(
+                    format!("Other channels ({})", rows.len() - live_count),
+                    |ui| {
+                        for &row in &rows[live_count..] {
+                            draw_row(ui, row);
+                        }
+                    },
+                );
+            }
+        });
+    }
+
     fn multi_card(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         let full = self.config.multi.len() >= MAX_TILES;
         let picked = self.config.multi.clone();
@@ -2654,10 +3013,14 @@ impl App {
                 }
             });
             if add {
-                if let Some(channel) = normalize_channel(&self.multi_input) {
-                    self.config.remember_multi(&channel);
-                    self.config.save();
-                    self.multi_input.clear();
+                match normalize_channel(&self.multi_input) {
+                    Some(channel) if picked.contains(&channel) => self.message("That channel is already in the grid."),
+                    Some(channel) if !full => {
+                        self.config.remember_multi(&channel);
+                        self.config.save();
+                        self.multi_input.clear();
+                    }
+                    _ => self.message("Enter a Twitch channel name or link and leave a free spot in the grid."),
                 }
             }
 
@@ -2723,7 +3086,7 @@ impl App {
                     .add_enabled(
                         picked.len() >= 2,
                         theme::primary(if picked.len() >= 2 {
-                            "Watch all"
+                            if self.tabs.iter().any(|tab| tab.grid) { "Replace current grid" } else { "Watch grid" }
                         } else {
                             "Pick two"
                         }),
@@ -2738,12 +3101,15 @@ impl App {
                 // throws work away.
                 if !picked.is_empty() {
                     if self.confirm_clear {
-                        if ui.small_button("Clear?").clicked() {
+                        if ui.button("Confirm clear").clicked() {
                             self.config.multi.clear();
                             self.config.save();
                             self.confirm_clear = false;
                         }
-                    } else if ui.small_button("Clear").clicked() {
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_clear = false;
+                        }
+                    } else if ui.button("Clear grid").clicked() {
                         self.confirm_clear = true;
                     }
                 }
@@ -2764,7 +3130,12 @@ impl App {
 
     /// A tab: its picture, its column, its controls, or the reason it has none.
     fn ui_tab(&mut self, root: &mut egui::Ui, index: usize, action: &mut Option<Action>) {
-        if self.tabs.get(index).map(|tab| tab.tiles.is_empty()).unwrap_or(true) {
+        if self
+            .tabs
+            .get(index)
+            .map(|tab| tab.tiles.is_empty())
+            .unwrap_or(true)
+        {
             self.ui_cold(root, index, action);
             return;
         }
@@ -2787,10 +3158,16 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
                 *action = Some(Action::TogglePause);
             }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::L)) {
+                *action = Some(Action::GoLive);
+            }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
                 *action = Some(Action::ToggleMute);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F))
+                || (fullscreen
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            {
                 *action = Some(Action::Fullscreen(!fullscreen));
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
@@ -2799,15 +3176,8 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::S)) {
                 *action = Some(Action::Panel(Panel::Stats));
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P)) {
-                *action = Some(Action::TogglePip);
-            }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Comma)) {
                 *action = Some(Action::Panel(Panel::Settings));
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) {
-                let back = ctx.input(|i| i.modifiers.shift);
-                *action = Some(Action::Next(!back));
             }
 
             // In a grid the digits hand a tile the sound, which is quicker than
@@ -2840,8 +3210,13 @@ impl App {
             }
             .min((content.width() * 0.45).max(260.0))
         };
+        let top = if fullscreen || self.pip {
+            content.top()
+        } else {
+            self.strip_rect.map_or(content.top(), |rect| rect.bottom())
+        };
         let video = egui::Rect::from_min_max(
-            content.min,
+            egui::pos2(content.left(), top),
             egui::pos2(
                 (content.right() - column).max(content.left() + 160.0),
                 content.bottom(),
@@ -2931,12 +3306,14 @@ impl App {
                 let mut reload = false;
 
                 egui::Area::new(egui::Id::unique(("rustich-tile", index, tile_index)))
-                    .fixed_pos(rect.left_bottom() + egui::vec2(6.0, -6.0))
-                    .pivot(egui::Align2::LEFT_BOTTOM)
+                    .fixed_pos(rect.left_top() + egui::vec2(6.0, 6.0))
+                    .pivot(egui::Align2::LEFT_TOP)
                     .constrain_to(rect)
                     .show(&ctx, |ui| {
+                        ui.set_clip_rect(rect.intersect(ctx.content_rect()));
                         theme::overlay().show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.set_max_width((rect.width() - 30.0).max(1.0));
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
                                 // The dot says which tile has the sound.
@@ -2968,23 +3345,15 @@ impl App {
                                 }
 
                                 if let Some((text, colour)) = status {
-                                    ui.label(
-                                        egui::RichText::new(text).small().color(colour),
-                                    );
+                                    ui.label(egui::RichText::new(text).small().color(colour));
                                 }
 
                                 if ended && ui.small_button("reload").clicked() {
                                     reload = true;
                                 }
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("×").color(theme::FAINT),
-                                        )
-                                        .frame(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text("close this channel")
+                                    .add(egui::Button::new("Remove").frame(false).small())
+                                    .on_hover_text("Remove this channel from the grid")
                                     .clicked()
                                 {
                                     remove = true;
@@ -3041,10 +3410,8 @@ impl App {
             self.ui_column(root, index, column, action);
         }
 
-        // The controls fade out while the pointer rests and come back the moment
-        // it moves: a player that keeps its chrome up has a stripe over the
-        // picture for as long as it plays. The column's heading goes with them;
-        // the chat's own lines never do, because they are what is being read.
+        // Keep controls visible in windowed mode. In fullscreen, reveal them
+        // on pointer activity or when a control has keyboard focus.
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let moved = match (pointer, self.pointer_seen) {
             (Some(now), Some(then)) => now != then,
@@ -3060,9 +3427,8 @@ impl App {
         // Where the bar was last frame, so resting the pointer on it does not
         // fade it away from under the pointer. (Asking egui instead would say
         // yes to the whole window.)
-        let holding = pointer
-            .map(|pos| self.bar_rect.is_some_and(|rect| rect.contains(pos)))
-            .unwrap_or(false);
+        let holding = egui::Popup::is_any_open(&ctx)
+            || pointer.is_some_and(|pos| self.bar_rect.is_some_and(|rect| rect.contains(pos)));
         let near_bottom = pointer
             .map(|pos| pos.y > video.bottom() - 120.0 && pos.x <= video.right())
             .unwrap_or(false);
@@ -3077,13 +3443,13 @@ impl App {
         // away is the stripe that burns into a screen. Only a paused picture,
         // the bar itself and the bottom of the picture hold them now, and the
         // bottom of the column beside it is reading chat, not asking for them.
-        let target = if self.pip {
-            if pointer.is_some() {
-                1.0
-            } else {
-                0.0
-            }
-        } else if paused || holding || near_bottom || !resting {
+        let target = if !fullscreen
+            || ctx.egui_wants_keyboard_input()
+            || paused
+            || holding
+            || near_bottom
+            || !resting
+        {
             1.0
         } else {
             0.0
@@ -3101,7 +3467,7 @@ impl App {
 
         // The badge says what the picture itself cannot: the channel, its
         // quality, and whether it is live. In a grid the tiles carry it.
-        if tiles == 1 && self.chrome > 0.02 {
+        if tiles == 1 && !self.pip && self.chrome > 0.02 {
             let Some(tile) = self.tabs[index].tiles.first() else {
                 return;
             };
@@ -3124,7 +3490,7 @@ impl App {
             let chrome = self.chrome;
             let panel = self.panel;
             let pip = self.pip;
-            let room = (video.width() - 28.0).max(220.0);
+            let room = (video.width() - 28.0).max(1.0);
 
             let bar = egui::Area::new(egui::Id::unique("rustich-bar"))
                 .fixed_pos(egui::pos2(video.center().x, video.bottom() - 14.0))
@@ -3141,6 +3507,7 @@ impl App {
                                 tab.tiles.len(),
                                 pip,
                                 panel,
+                                self.config.favorites.contains(&tile.channel),
                                 &mut volume,
                                 muted,
                                 fullscreen,
@@ -3169,22 +3536,18 @@ impl App {
         width: f32,
         action: &mut Option<Action>,
     ) {
-        let channel = self.tabs[index].focused().map(|channel| channel.to_string());
-        // The chat names its own channel under this, so the heading is what
-        // the column is rather than the channel a second time.
+        let channel = self.tabs[index]
+            .focused()
+            .map(|channel| channel.to_string());
+        // Chat draws its own header.
         let heading = match self.panel {
-            Panel::Chat => "Chat".to_string(),
-            Panel::Stats => "Watch time".to_string(),
-            Panel::Settings => "Settings".to_string(),
+            Panel::Chat => None,
+            Panel::Stats => Some("Watch time"),
+            Panel::Settings => Some("Settings"),
             Panel::None => return,
         };
         let panel = self.panel;
-        // The heading fades with the bar. It is a frame behind it, because the
-        // bar is laid out after this column, which is a sixth of a second of a
-        // fade and not a jump.
-        let chrome = self.chrome;
         let mut close = false;
-        let mut chat_close = false;
 
         egui::Panel::right("rustich-column")
             .exact_size(width)
@@ -3194,32 +3557,34 @@ impl App {
             .show(root, |ui| {
                 // Under the strip while it is down: the column runs the height
                 // of the window and the strip floats over its top.
-                ui.add_space(TAB_HEIGHT * self.strip);
+                ui.add_space(self.strip_rect.map_or(0.0, |rect| rect.height()));
 
-                // The chat's heading is chrome like the bar's: a chat line
-                // moves, "Chat ×" sits in one place for hours, and that is
-                // what burns into a screen. It fades where it stands, so the
-                // lines under it never shift, and its × cannot be hit while it
-                // is gone.
-                let opacity = if panel == Panel::Chat { chrome } else { 1.0 };
-                let catch = opacity > 0.5;
-                ui.scope(|ui| {
-                    ui.multiply_opacity(opacity);
+                // Keep the composer and the chat header outside the log's scroll area.
+                if panel == Panel::Chat {
+                    if let Some(channel) = channel.as_deref() {
+                        egui::Panel::bottom("rustich-chat-compose")
+                            .resizable(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
+                            .show(ui, |ui| {
+                                self.twitch_ui.compose(ui, channel);
+                                ui.hyperlink_to(
+                                    "Open chat on Twitch",
+                                    format!("https://www.twitch.tv/popout/{channel}/chat"),
+                                );
+                            });
+                        if let Some(chat) = self.chat_for(channel) {
+                            chat.ui(ui, &mut close);
+                        }
+                    }
+                } else {
                     egui::Sides::new().show(
                         ui,
                         |ui| {
-                            ui.label(egui::RichText::new(heading).strong());
+                            ui.label(egui::RichText::new(heading.unwrap_or_default()).strong());
                         },
                         |ui| {
                             if ui
-                                .add_enabled(
-                                    catch,
-                                    egui::Button::new(
-                                        egui::RichText::new("×").color(theme::FAINT),
-                                    )
-                                    .frame(false)
-                                    .small(),
-                                )
+                                .add(egui::Button::new("Close panel"))
                                 .on_hover_text("close this column")
                                 .clicked()
                             {
@@ -3227,27 +3592,20 @@ impl App {
                             }
                         },
                     );
-                });
-                ui.add_space(6.0);
+                    ui.add_space(6.0);
 
-                egui::ScrollArea::vertical()
-                    .id_salt("rustich-column-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match panel {
-                        Panel::Chat => {
-                            if let Some(channel) = channel.as_deref() {
-                                if let Some(chat) = self.chat_for(channel) {
-                                    chat.ui(ui, &mut chat_close);
-                                }
-                            }
-                        }
-                        Panel::Stats => self.stats_panel(ui, action),
-                        Panel::Settings => self.settings_panel(ui, action),
-                        Panel::None => {}
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("rustich-column-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match panel {
+                            Panel::Stats => self.stats_panel(ui, action),
+                            Panel::Settings => self.settings_panel(ui, action),
+                            _ => {}
+                        });
+                }
             });
 
-        if close || chat_close {
+        if close {
             self.panel = Panel::None;
         }
     }
@@ -3264,12 +3622,13 @@ impl App {
             .frame(egui::Frame::NONE.fill(theme::BACKGROUND))
             .show(root, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(
-                        egui::RichText::new(title)
-                            .size(theme::TITLE)
-                            .strong(),
-                    );
+                    ui.add_space(if pip { 8.0 } else { 60.0 });
+                    if pip && ui.button("Expand window").clicked() {
+                        *action = Some(Action::TogglePip);
+                    } else if self.fullscreen && ui.button("Exit fullscreen").clicked() {
+                        *action = Some(Action::Fullscreen(false));
+                    }
+                    ui.label(egui::RichText::new(title).size(theme::TITLE).strong());
                     ui.add_space(6.0);
 
                     if let Some(channel) = pending {
@@ -3288,24 +3647,14 @@ impl App {
                         }
                     } else {
                         ui.label(
-                            egui::RichText::new("This tab is stopped; it keeps its place in the strip.")
-                                .color(theme::MUTED),
+                            egui::RichText::new(
+                                "This tab is stopped; it keeps its place in the strip.",
+                            )
+                            .color(theme::MUTED),
                         );
                         ui.add_space(10.0);
                         if ui.add(theme::primary("Watch")).clicked() {
                             *action = Some(Action::Start(index));
-                        }
-                        // A compact window with nothing playing has no bar of
-                        // its own, so it keeps the way back out of one.
-                        if pip {
-                            ui.add_space(6.0);
-                            if ui
-                                .button("Expand")
-                                .on_hover_text("P leaves picture-in-picture")
-                                .clicked()
-                            {
-                                *action = Some(Action::TogglePip);
-                            }
                         }
                     }
                 });
@@ -3340,7 +3689,10 @@ impl App {
             shown * (shown / ASPECT)
         };
 
-        let mut best = (self.columns.clamp(1, count).max(1), area_of(self.columns.max(1)));
+        let mut best = (
+            self.columns.clamp(1, count).max(1),
+            area_of(self.columns.max(1)),
+        );
         for columns in 1..=count {
             let area = area_of(columns);
             // A tenth more picture has to be on offer before the arrangement
@@ -3369,80 +3721,6 @@ impl App {
             })
             .collect()
     }
-
-    /// A window with no title bar has no border to drag bigger by either, and
-    /// Windows does not make one up: eight thin strips along the edges and
-    /// corners ask the window manager for the resize the frame used to give.
-    /// macOS keeps a resize border of its own outside the content, so there
-    /// these only catch what the system leaves in the picture.
-    fn ui_resize_edges(&self, ui: &mut egui::Ui) {
-        use egui::viewport::ResizeDirection;
-
-        let screen = ui.ctx().content_rect();
-        let edge = 6.0;
-        let corner = edge * 2.0;
-        let (left, right) = (screen.left(), screen.right());
-        let (top, bottom) = (screen.top(), screen.bottom());
-
-        let handles = [
-            (
-                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, top + edge)),
-                ResizeDirection::North,
-            ),
-            (
-                egui::Rect::from_min_max(egui::pos2(left, bottom - edge), egui::pos2(right, bottom)),
-                ResizeDirection::South,
-            ),
-            (
-                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + edge, bottom)),
-                ResizeDirection::West,
-            ),
-            (
-                egui::Rect::from_min_max(egui::pos2(right - edge, top), egui::pos2(right, bottom)),
-                ResizeDirection::East,
-            ),
-            (
-                egui::Rect::from_min_max(
-                    egui::pos2(left, top),
-                    egui::pos2(left + corner, top + corner),
-                ),
-                ResizeDirection::NorthWest,
-            ),
-            (
-                egui::Rect::from_min_max(
-                    egui::pos2(right - corner, top),
-                    egui::pos2(right, top + corner),
-                ),
-                ResizeDirection::NorthEast,
-            ),
-            (
-                egui::Rect::from_min_max(
-                    egui::pos2(left, bottom - corner),
-                    egui::pos2(left + corner, bottom),
-                ),
-                ResizeDirection::SouthWest,
-            ),
-            (
-                egui::Rect::from_min_max(
-                    egui::pos2(right - corner, bottom - corner),
-                    egui::pos2(right, bottom),
-                ),
-                ResizeDirection::SouthEast,
-            ),
-        ];
-
-        for (index, (rect, direction)) in handles.into_iter().enumerate() {
-            let response = ui.interact(
-                rect,
-                egui::Id::unique(("rustich-resize", index)),
-                egui::Sense::drag(),
-            );
-            if response.drag_started() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
-            }
-        }
-    }
 }
 
 impl eframe::App for App {
@@ -3470,15 +3748,35 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut action: Option<Action> = None;
+        let ctx = ui.ctx();
+        // Walk tabs from anywhere, including Home and a tab with no player,
+        // but never while a field has the keyboard.
+        if !ctx.egui_wants_keyboard_input() {
+            for (modifiers, forward) in [
+                (egui::Modifiers::CTRL | egui::Modifiers::SHIFT, false),
+                (egui::Modifiers::CTRL, true),
+            ] {
+                if !self.pip && ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::Tab)) {
+                    action = Some(Action::Next(forward));
+                    break;
+                }
+            }
+        }
+        if !ctx.egui_wants_keyboard_input()
+            && (self.pip
+                || self
+                    .active
+                    .is_some_and(|i| self.tabs.get(i).is_some_and(|tab| !tab.tiles.is_empty())))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P))
+        {
+            action = Some(Action::TogglePip);
+        }
 
         // The whole window is the app's dark before a panel paints anything:
         // a band along the top that no panel covers, after a fullscreen switch
         // or a resize, would otherwise be whatever the surface was left with.
-        ui.painter().rect_filled(
-            ui.max_rect(),
-            egui::CornerRadius::ZERO,
-            theme::BACKGROUND,
-        );
+        ui.painter()
+            .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, theme::BACKGROUND);
 
         if !self.pip {
             self.ui_strip(ui.ctx(), &mut action);
@@ -3489,13 +3787,13 @@ impl eframe::App for App {
             _ => self.ui_home(ui, &mut action),
         }
 
-        // Without a title bar the window has no frame of its own to resize by,
-        // so the edges are ours. They come last, over the picture's own clicks,
-        // and a window that covers the screen has no edges to drag.
-        if !self.fullscreen {
-            self.ui_resize_edges(ui);
+        let client_id = self.twitch_ui.client_id_input.trim();
+        if client_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && client_id != self.config.twitch_client_id
+        {
+            self.config.twitch_client_id = client_id.to_owned();
+            self.dirty = true;
         }
-
         if let Some(action) = action {
             self.apply(ui.ctx(), action);
         }
@@ -3596,8 +3894,7 @@ fn status_text(tile: &Tile, snapshot: &Snapshot) -> (String, egui::Color32) {
     ("live".to_string(), theme::LIVE)
 }
 
-/// The controls at the bottom of the picture. They wrap, so a narrow window
-/// drops a row rather than the ends of the bar.
+/// The controls at the bottom of the picture. Narrow windows put more in the menu.
 #[allow(clippy::too_many_arguments)]
 fn ui_bar(
     ui: &mut egui::Ui,
@@ -3606,6 +3903,7 @@ fn ui_bar(
     tiles: usize,
     pip: bool,
     panel: Panel,
+    favorite: bool,
     volume: &mut f32,
     muted: bool,
     fullscreen: bool,
@@ -3619,26 +3917,6 @@ fn ui_bar(
             ui.spacing_mut().item_spacing.y = 6.0;
 
             if pip {
-                // Without a title bar there is nothing else to grab.
-                let (grip, response) =
-                    ui.allocate_exact_size(egui::vec2(16.0, 22.0), egui::Sense::drag());
-                {
-                    let painter = ui.painter();
-                    for row in -1..=1 {
-                        for column in 0..2 {
-                            painter.circle_filled(
-                                grip.center()
-                                    + egui::vec2(column as f32 * 4.0 - 2.0, row as f32 * 5.0),
-                                1.3,
-                                theme::FAINT,
-                            );
-                        }
-                    }
-                }
-                if response.on_hover_text("drag to move").drag_started() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-
                 if ui
                     .button(if tile.paused { "Play" } else { "Pause" })
                     .on_hover_text("Space")
@@ -3646,13 +3924,8 @@ fn ui_bar(
                 {
                     *action = Some(Action::TogglePause);
                 }
-                if ui
-                    .selectable_label(muted, if muted { "Muted" } else { "Mute" })
-                    .on_hover_text("M mutes")
-                    .clicked()
-                {
-                    *action = Some(Action::ToggleMute);
-                }
+                live_button(ui, action);
+                mute_button(ui, muted, action);
                 if ui
                     .button("Expand")
                     .on_hover_text("P leaves picture-in-picture")
@@ -3674,151 +3947,150 @@ fn ui_bar(
                 *action = Some(Action::TogglePause);
             }
 
-            if ui
-                .selectable_label(muted, if muted { "Muted" } else { "Mute" })
-                .on_hover_text("M mutes")
-                .clicked()
-            {
-                *action = Some(Action::ToggleMute);
-            }
+            live_button(ui, action);
 
-            ui.spacing_mut().slider_width = 90.0;
-            if ui
-                .add(egui::Slider::new(volume, 0.0..=100.0).suffix("%"))
-                .on_hover_text("the volume is remembered")
-                .changed()
-            {
-                *action = Some(Action::Volume(*volume));
-            }
-
-            // Auto sits at the top with the variant it settled on beside it,
-            // so the selector says both what is chosen and what is playing.
-            let playing = tile
-                .variants
-                .get(tile.index)
-                .map(|variant| variant.label.clone())
-                .unwrap_or_else(|| "?".to_string());
-            let selected = if quality == Quality::Auto {
-                format!("Auto · {playing}")
+            let wide = room >= 510.0;
+            if wide {
+                volume_controls(ui, volume, muted, action);
             } else {
-                playing
-            };
-
-            let combo = egui::ComboBox::from_id_salt("rustich-variant")
-                .selected_text(selected)
-                .width(116.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(quality == Quality::Auto, "Auto")
-                        .on_hover_text("follows the connection and this player's memory")
-                        .clicked()
-                        && quality != Quality::Auto
-                    {
-                        *action = Some(Action::Quality(Quality::Auto));
-                    }
-
-                    ui.separator();
-
-                    for (index, variant) in tile.variants.iter().enumerate() {
-                        if ui
-                            .selectable_label(index == tile.index, &variant.label)
-                            .clicked()
-                            && index != tile.index
-                        {
-                            *action = Some(Action::SwitchVariant(index));
-                        }
-                    }
-                });
-            combo.response.on_hover_text(if tiles > 1 {
-                "Auto for the whole player, or this tile's own quality"
-            } else {
-                "Auto for the whole player, or this tab's own quality"
-            });
-
-            // One of these columns at a time, and the button shows which.
+                mute_button(ui, muted, action);
+            }
             if ui
                 .selectable_label(panel == Panel::Chat, "Chat")
-                .on_hover_text("C")
+                .on_hover_text("Toggle chat (C)")
                 .clicked()
             {
                 *action = Some(Action::Panel(Panel::Chat));
             }
+            let full_label = if fullscreen {
+                "Exit fullscreen"
+            } else {
+                "Fullscreen"
+            };
             if ui
-                .selectable_label(panel == Panel::Stats, "Stats")
-                .on_hover_text("S")
-                .clicked()
-            {
-                *action = Some(Action::Panel(Panel::Stats));
-            }
-            if ui
-                .selectable_label(panel == Panel::Settings, "Settings")
-                .on_hover_text(",")
-                .clicked()
-            {
-                *action = Some(Action::Panel(Panel::Settings));
-            }
-
-            // A grid has room for one more channel, and no room for a second
-            // window.
-            if tiles > 1 && tiles < MAX_TILES {
-                if ui
-                    .button("+ Channel")
-                    .on_hover_text("one more picture in this grid")
-                    .clicked()
-                {
-                    *action = Some(Action::Add);
-                }
-            }
-
-            let compact = ui.add_enabled(tiles == 1, egui::Button::new("Compact"));
-            if compact
-                .on_hover_text(if tiles == 1 {
-                    "P puts the video in a small window on top"
-                } else {
-                    "picture-in-picture is for one channel"
-                })
-                .clicked()
-            {
-                *action = Some(Action::TogglePip);
-            }
-
-            if ui
-                .button(if fullscreen {
-                    "Leave fullscreen"
-                } else {
-                    "Fullscreen"
-                })
-                .on_hover_text("F")
+                .button(full_label)
+                .on_hover_text("Toggle fullscreen (F)")
                 .clicked()
             {
                 *action = Some(Action::Fullscreen(!fullscreen));
             }
 
-            // Stop keeps the tab and gives its players back; its × closes it.
-            if ui
-                .button("Stop")
-                .on_hover_text("stop this tab, which keeps its place in the strip")
-                .clicked()
-            {
-                *action = Some(Action::Stop);
-            }
+            ui.menu_button("More", |ui| {
+                if !wide {
+                    volume_slider(ui, volume, action);
+                    ui.separator();
+                }
+                let playing = tile
+                    .variants
+                    .get(tile.index)
+                    .map_or("–", |variant| variant.label.as_str());
+                let auto = quality == Quality::Auto && tile.pinned.is_none();
+                ui.menu_button(
+                    format!("Quality · {}{playing}", if auto { "Auto · " } else { "" }),
+                    |ui| {
+                        ui.label("Quality");
+                        if ui.selectable_label(auto, "Auto").clicked() {
+                            if !auto {
+                                *action = Some(Action::Quality(Quality::Auto));
+                            }
+                            ui.close();
+                        }
+                        for (index, variant) in tile.variants.iter().enumerate() {
+                            if ui
+                                .selectable_label(!auto && index == tile.index, &variant.label)
+                                .clicked()
+                            {
+                                if auto || index != tile.index {
+                                    *action = Some(Action::SwitchVariant(index));
+                                }
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                for (label, item) in [("Watch time", Panel::Stats), ("Settings", Panel::Settings)] {
+                    if ui.selectable_label(panel == item, label).clicked() {
+                        *action = Some(Action::Panel(item));
+                        ui.close();
+                    }
+                }
+                if tiles > 1 && tiles < MAX_TILES && ui.button("Add a channel").clicked() {
+                    *action = Some(Action::Add);
+                    ui.close();
+                }
+                if tiles == 1 && ui.button("Picture-in-picture").clicked() {
+                    *action = Some(Action::TogglePip);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button(if favorite {
+                        "Remove favorite"
+                    } else {
+                        "Save as favorite"
+                    })
+                    .clicked()
+                {
+                    *action = Some(Action::ToggleFavorite(tile.channel.clone()));
+                    ui.close();
+                }
+                ui.hyperlink_to(
+                    "Open on Twitch",
+                    format!("https://www.twitch.tv/{}", tile.channel),
+                )
+                .on_hover_text("Follow or unfollow this channel on Twitch");
+                if ui.button("Stop playback").clicked() {
+                    *action = Some(Action::Stop);
+                    ui.close();
+                }
+            });
         });
     });
 }
 
-/// The next variant in one direction, skipping audio-only entries.
-fn step_variant(variants: &[Variant], from: usize, direction: isize) -> Option<usize> {
-    let mut index = from as isize + direction;
+fn volume_controls(ui: &mut egui::Ui, volume: &mut f32, muted: bool, action: &mut Option<Action>) {
+    ui.horizontal(|ui| {
+        mute_button(ui, muted, action);
+        volume_slider(ui, volume, action);
+    });
+}
 
-    while index >= 0 && (index as usize) < variants.len() {
-        let candidate = index as usize;
-        if !variants[candidate].audio_only {
-            return Some(candidate);
-        }
-        index += direction;
+fn mute_button(ui: &mut egui::Ui, muted: bool, action: &mut Option<Action>) {
+    if ui
+        .button(if muted { "Unmute" } else { "Mute" })
+        .on_hover_text("M")
+        .clicked()
+    {
+        *action = Some(Action::ToggleMute);
     }
+}
 
-    None
+fn volume_slider(ui: &mut egui::Ui, volume: &mut f32, action: &mut Option<Action>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 72.0;
+        if ui
+            .add(
+                egui::Slider::new(volume, 0.0..=100.0)
+                    .suffix("%")
+                    .fixed_decimals(0),
+            )
+            .changed()
+        {
+            *action = Some(Action::Volume(*volume));
+        }
+    });
+}
+
+/// The one control that answers a picture that came back behind: a rebuffer
+/// plays on from where it stopped, and nothing brings it forward on its own.
+fn live_button(ui: &mut egui::Ui, action: &mut Option<Action>) {
+    if ui
+        .button("Go live")
+        .on_hover_text("Skip to the live edge (L)")
+        .clicked()
+    {
+        *action = Some(Action::GoLive);
+    }
 }
 
 /// A bar for each bucket: hours of today, days of a week or a month, months of
@@ -3871,7 +4143,7 @@ fn stats_chart(ui: &mut egui::Ui, unit: &str, buckets: &[(String, u64)]) {
     // As many labels as fit, rather than a fixed six that collide on a narrow
     // panel and thin out on a wide one.
     let fit = ((rect.width() / 46.0) as usize).max(2);
-    let step = (count / fit).max(1);
+    let step = count.div_ceil(fit).max(1);
 
     for (index, (label, millis)) in buckets.iter().enumerate() {
         let fraction = *millis as f32 / max as f32;
@@ -3887,7 +4159,7 @@ fn stats_chart(ui: &mut egui::Ui, unit: &str, buckets: &[(String, u64)]) {
             theme::ACCENT,
         );
 
-        if index % step == 0 || index + 1 == count {
+        if index % step == 0 {
             painter.text(
                 egui::pos2(center, rect.bottom() - 10.0),
                 egui::Align2::CENTER_CENTER,
@@ -3917,11 +4189,26 @@ fn config_hint() -> &'static str {
     }
 }
 
-/// Bottom right of the screen, with a margin, in screen coordinates.
-fn pip_corner(info: &egui::ViewportInfo) -> egui::Pos2 {
-    let monitor = info.monitor_size.unwrap_or(egui::vec2(1512.0, 982.0));
-    egui::pos2(
-        (monitor.x - PIP_SIZE.x - PIP_MARGIN).max(0.0),
-        (monitor.y - PIP_SIZE.y - PIP_BOTTOM).max(0.0),
-    )
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn auto_reload_keeps_current_quality() {
+        let variants = [720, 480].map(|height| Variant {
+            label: height.to_string(),
+            height: Some(height),
+            bandwidth: height.into(),
+            audio_only: false,
+            url: String::new(),
+        });
+        assert_eq!(
+            Reopen::Keep.variant(Quality::Auto, &variants, None, 1),
+            Some(1)
+        );
+        assert_eq!(
+            Reopen::Default.variant(Quality::Auto, &variants, None, 1),
+            Some(0)
+        );
+    }
 }

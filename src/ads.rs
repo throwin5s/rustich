@@ -8,7 +8,10 @@
 //!   starting with `stitched-ad-`) mark a time range of ads; segments whose
 //!   `#EXT-X-PROGRAM-DATE-TIME` falls inside one of those ranges are ads.
 //! * `#EXTINF` titles containing "Amazon" are ads.
-//! * `#EXT-X-TWITCH-PREFETCH` segments right after an ad are ads as well.
+//!
+//! `#EXT-X-TWITCH-PREFETCH` entries are dropped as well, ad or not: Twitch
+//! announces the next segments there before they are on the CDN, and a player
+//! that starts at the live edge lands on the newest entries of the playlist.
 //!
 //! The ad segments are dropped, the two remaining halves are joined with an
 //! `#EXT-X-DISCONTINUITY` so decoders resync cleanly, and every segment URI is
@@ -46,7 +49,6 @@ pub fn filter(
     let mut duration = 0.0f64;
     let mut title = String::new();
     let mut gap = false;
-    let mut last_was_ad = false;
     let mut discontinuity = false;
 
     for raw in src.lines() {
@@ -100,6 +102,22 @@ pub fn filter(
         upstream_segments += 1;
         let seg_duration = if duration > 0.0 { duration } else { 2.0 };
 
+        // `#EXT-X-TWITCH-PREFETCH` is Twitch announcing the next segment before
+        // it is on the CDN, and it is not a segment to play yet: a player that
+        // starts at the live edge lands on the newest entries of the playlist,
+        // and one of those being a segment that does not exist is a failed
+        // fetch at the very moment the picture begins. The next reload brings
+        // it back as an ordinary segment, a second or two later.
+        if prefetch {
+            if let Some(start) = pdt {
+                pdt = Some(start + seg_duration);
+            }
+            pdt_line = None;
+            discontinuity = false;
+            title.clear();
+            continue;
+        }
+
         let is_ad = strip_ads
             && (title.to_ascii_lowercase().contains("amazon")
                 || match pdt {
@@ -107,13 +125,11 @@ pub fn filter(
                         .iter()
                         .any(|(from, to)| start < *to && start + seg_duration > *from),
                     None => false,
-                }
-                || (prefetch && last_was_ad));
+                });
 
         if is_ad {
             had_ads = true;
             gap = true;
-            last_was_ad = true;
         } else {
             if gap || discontinuity {
                 body.push_str("#EXT-X-DISCONTINUITY\n");
@@ -131,7 +147,6 @@ pub fn filter(
             body.push('\n');
             segments += 1;
             gap = false;
-            last_was_ad = false;
         }
 
         if let Some(start) = pdt {
@@ -241,6 +256,28 @@ https://cdn/b.ts\n";
         assert!(!out.playlist.contains("DATERANGE"));
         assert_eq!(out.playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
         assert!(!out.playlist.contains("#EXT-X-MEDIA-SEQUENCE:50"));
+    }
+
+    #[test]
+    fn drops_prefetch_segments() {
+        // Twitch's own shape: ordinary segments, then the next ones announced
+        // before they exist.
+        let src = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:6\n\
+#EXT-X-PROGRAM-DATE-TIME:2024-05-03T12:00:00.000Z\n\
+#EXTINF:2.000,live\n\
+https://cdn/a.ts\n\
+#EXT-X-PROGRAM-DATE-TIME:2024-05-03T12:00:02.000Z\n\
+#EXTINF:2.000,live\n\
+https://cdn/b.ts\n\
+#EXT-X-TWITCH-PREFETCH:https://cdn/c.ts\n\
+#EXT-X-TWITCH-PREFETCH:https://cdn/d.ts\n";
+
+        let out = filter(src, true, map);
+        assert_eq!(out.segments, 2);
+        assert!(out.playlist.contains("https://cdn/b.ts"));
+        assert!(!out.playlist.contains("https://cdn/c.ts"));
+        assert!(!out.playlist.contains("https://cdn/d.ts"));
     }
 
     #[test]

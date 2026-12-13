@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::clock;
 
 const KEEP_HOUR_DAYS: i64 = 14;
+const ALL_CHART_MONTHS: i64 = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Range {
@@ -57,8 +58,8 @@ impl Range {
             Range::Day => "today, hour by hour",
             Range::Week => "the last seven days",
             Range::Month => "the last thirty days",
-            Range::Year => "the last twelve months",
-            Range::All => "everything recorded",
+            Range::Year => "this month and the previous eleven",
+            Range::All => "all watch time; chart shows up to ten years",
         }
     }
 }
@@ -194,7 +195,8 @@ impl Stats {
 
         let (today, _) = clock::now();
         let keep_from = today - KEEP_HOUR_DAYS;
-        self.hours.retain(|hour, _| hour.div_euclid(24) >= keep_from);
+        self.hours
+            .retain(|hour, _| hour.div_euclid(24) >= keep_from);
 
         let mut text = String::new();
         for (hour, channels) in &self.hours {
@@ -210,7 +212,12 @@ impl Stats {
         }
         for (day, channels) in &self.days {
             for (channel, millis) in channels {
-                text.push_str(&format!("{} {}={}\n", clock::day_key(*day), channel, millis));
+                text.push_str(&format!(
+                    "{} {}={}\n",
+                    clock::day_key(*day),
+                    channel,
+                    millis
+                ));
             }
         }
 
@@ -227,11 +234,7 @@ impl Stats {
 
     /// Channel and watched time in the range, longest first.
     pub fn rows(&self, range: Range) -> Vec<(String, u64)> {
-        let mut rows: Vec<(String, u64)> = self
-            .totals(range)
-            .into_iter()
-            .map(|(channel, millis)| (channel, millis))
-            .collect();
+        let mut rows: Vec<(String, u64)> = self.totals(range).into_iter().collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         rows
     }
@@ -275,27 +278,26 @@ impl Stats {
             }
 
             Range::Year | Range::All => {
-                let from = if range == Range::Year {
-                    today - 364
+                let last = month_key(today);
+                let first = if range == Range::Year {
+                    last - 11
                 } else {
-                    i64::MIN
+                    let Some((&earliest, _)) = self.days.range(..=today).next() else {
+                        return Vec::new();
+                    };
+                    month_key(earliest).max(last - ALL_CHART_MONTHS + 1)
                 };
 
-                let mut months: BTreeMap<i64, u64> = BTreeMap::new();
-                for (day, channels) in self.days.range(from..=today) {
-                    let (year, month, _) = clock::civil_from_days(*day);
-                    *months.entry(year * 12 + month - 1).or_default() +=
-                        channels.values().sum::<u64>();
+                let mut months = vec![0; (last - first + 1) as usize];
+                for (&day, channels) in self.days.range(month_start(first)..=today) {
+                    months[(month_key(day) - first) as usize] += channels.values().sum::<u64>();
                 }
 
-                // A chart of everything needs the years on the labels, a chart
-                // of one year does not.
                 let with_year = months.len() > 12;
-
-                months
-                    .into_iter()
+                (first..=last)
+                    .zip(months)
                     .map(|(key, value)| {
-                        let (year, month) = (key.div_euclid(12), key.rem_euclid(12) + 1);
+                        let (year, month) = month_parts(key);
                         (clock::label_month(year, month, with_year), value)
                     })
                     .collect()
@@ -327,7 +329,7 @@ impl Stats {
         let from = match range {
             Range::Week => today - 6,
             Range::Month => today - 29,
-            Range::Year => today - 364,
+            Range::Year => month_start(month_key(today) - 11),
             _ => i64::MIN,
         };
 
@@ -339,6 +341,20 @@ impl Stats {
 
         totals
     }
+}
+
+fn month_key(day: i64) -> i64 {
+    let (year, month, _) = clock::civil_from_days(day);
+    year * 12 + month - 1
+}
+
+fn month_parts(key: i64) -> (i64, i64) {
+    (key.div_euclid(12), key.rem_euclid(12) + 1)
+}
+
+fn month_start(key: i64) -> i64 {
+    let (year, month) = month_parts(key);
+    clock::days_from_civil(year, month, 1)
 }
 
 fn parse_day(text: &str) -> Option<i64> {
@@ -435,10 +451,30 @@ mod tests {
         assert_eq!(stats.total(Range::Week), 5_400_000);
 
         // A year of it is the bar chart's twelve months.
-        assert!(stats.buckets(Range::Year).len() <= 12);
+        assert_eq!(stats.buckets(Range::Year).len(), 12);
         assert!(stats.buckets(Range::Week).len() == 7);
         assert!(stats.buckets(Range::Month).len() == 30);
-        assert!(stats.buckets(Range::Day).len() >= 1);
+        assert!(!stats.buckets(Range::Day).is_empty());
+    }
+
+    #[test]
+    fn month_charts_preserve_gaps_and_bound_history() {
+        let today = clock::now().0;
+        let current = month_key(today);
+        let stats = stats_with(&[(today, "a", 10), (month_start(current - 2), "a", 20)]);
+        let all: Vec<_> = stats
+            .buckets(Range::All)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(all, [20, 0, 10]);
+        assert_eq!(stats.total(Range::Year), 30);
+
+        let old = month_start(current - ALL_CHART_MONTHS);
+        let stats = stats_with(&[(today, "a", 10), (old, "a", 20)]);
+        assert_eq!(stats.buckets(Range::All).len(), ALL_CHART_MONTHS as usize);
+        assert_eq!(stats.total(Range::All), 30);
+        assert_eq!(stats.total(Range::Year), 10);
     }
 
     #[test]

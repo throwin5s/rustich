@@ -26,6 +26,13 @@ const EMOTE_HEIGHT: f32 = 28.0;
 /// The width of the time-of-day column, so every name down the panel starts at
 /// the same place instead of stepping in and out with the length of the clock.
 const TIME_WIDTH: f32 = 36.0;
+/// How far apart the parts of one message sit: a badge from the name, the name
+/// from the text, and one wrapped line from the next.
+const LINE_GAP: f32 = 4.0;
+/// How far a message sits below the last line of the one before it: more than
+/// `LINE_GAP` between its own lines, and more than the break after its first
+/// line, which is a whole row tall.
+const MESSAGE_GAP: f32 = 10.0;
 const MAX_LOADS_IN_FLIGHT: usize = 6;
 /// How long a new line takes to fade in, in seconds.
 const ENTRANCE: f32 = 0.18;
@@ -154,7 +161,7 @@ impl Chat {
 
         Chat {
             channel: channel.to_string(),
-            status: "connecting…".to_string(),
+            status: "Connecting…".to_string(),
             room_id: None,
             messages: VecDeque::new(),
             tx,
@@ -263,7 +270,11 @@ impl Chat {
 
             // Keep the animated set within its own budget by showing the first
             // frame of anything extra.
-            let animated = self.emotes.values().filter(|emote| emote.frames > 1).count();
+            let animated = self
+                .emotes
+                .values()
+                .filter(|emote| emote.frames > 1)
+                .count();
             let mut frames = loaded.frames;
             let mut delays = loaded.delays;
             let mut image = loaded.image;
@@ -286,13 +297,14 @@ impl Chat {
             );
         }
 
-        if added > 0 && self.status.starts_with("connecting") {
+        if added > 0 && self.status == "Connecting…" {
             self.status = String::new();
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, opacity: f32, close: &mut bool) {
-        self.heading(ui, opacity, close);
+    pub fn ui(&mut self, ui: &mut egui::Ui, close: &mut bool) {
+        self.heading(ui, close);
+        let jump_to_latest = !self.pinned && ui.button("Jump to latest").clicked();
 
         let mut needed: Vec<String> = Vec::new();
         let animate = self.animate_messages;
@@ -305,7 +317,7 @@ impl Chat {
             // place you left it rather than the other channel's.
             let area = egui::ScrollArea::vertical()
                 .id_salt(("rustich-chat-log", channel.as_str()))
-                .stick_to_bottom(self.pinned)
+                .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let start = self.messages.len().saturating_sub(VISIBLE_MESSAGES);
@@ -313,10 +325,7 @@ impl Chat {
                     // second, and a screenful of lines each sliding up into
                     // place is what made it feel like it was stuttering.
                     let fading = self.messages.len().saturating_sub(ENTRANCE_LINES);
-                    // A message's own wrapped lines are 4 px apart (`row`), so
-                    // messages need a little more than that to read as separate
-                    // from one another rather than as more of the same.
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = MESSAGE_GAP;
 
                     for (offset, message) in self.messages.iter().skip(start).enumerate() {
                         let progress = if animate && start + offset >= fading {
@@ -344,6 +353,9 @@ impl Chat {
                     // Room under the last line, so the newest one is never
                     // pressed against the bottom edge.
                     ui.add_space(4.0);
+                    if jump_to_latest {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
                 });
 
             // Scrolling away from the bottom stops the log following new lines,
@@ -358,57 +370,26 @@ impl Chat {
         }
     }
 
-    /// The channel and, when the socket has something to say, its status: a
-    /// small dot while the chat is connected, and the reason when it is not.
-    /// The column's × sits at the end of the same row, so a chat is one heading
-    /// rather than a "Chat" over a channel name.
-    fn heading(&self, ui: &mut egui::Ui, opacity: f32, close: &mut bool) {
-        // Chrome like the bar: a line moves, the channel's name sits in one
-        // place all evening, so it fades where it stands. The × does not: it
-        // is the only way to put the chat away with the mouse, and a control
-        // that fades out of reach is not one.
-        egui::Sides::new().show(
-            ui,
-            |ui| {
-                ui.scope(|ui| {
-                    ui.multiply_opacity(opacity);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(format!("#{}", self.channel))
-                                .strong()
-                                .color(egui::Color32::from_gray(226)),
-                        );
+    fn heading(&self, ui: &mut egui::Ui, close: &mut bool) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            // Give Close its space before laying out the channel name.
+            if ui.button("Close chat").clicked() {
+                *close = true;
+            }
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("#{}", self.channel)).strong())
+                        .wrap(),
+                );
+            });
+        });
 
-                        if self.status.is_empty() {
-                            let (dot, response) =
-                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, theme::LIVE);
-                            response.on_hover_text("joined Twitch chat");
-                        } else {
-                            ui.label(
-                                egui::RichText::new(&self.status)
-                                    .small()
-                                    .color(theme::FAINT),
-                            );
-                        }
-                    });
-                });
-            },
-            |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("×").color(theme::FAINT))
-                            .frame(false)
-                            .small(),
-                    )
-                    .on_hover_text("close the chat: C brings it back")
-                    .clicked()
-                {
-                    *close = true;
-                }
-            },
-        );
+        let (status, color) = if self.status.is_empty() {
+            ("Connected", theme::LIVE)
+        } else {
+            (self.status.as_str(), theme::MUTED)
+        };
+        ui.add(egui::Label::new(egui::RichText::new(status).small().color(color)).wrap());
 
         ui.add_space(6.0);
 
@@ -504,7 +485,7 @@ fn row(
         );
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(LINE_GAP, LINE_GAP);
 
             for badge in &message.badges {
                 pill(ui, badge);
@@ -579,9 +560,9 @@ fn pill(ui: &mut egui::Ui, label: &str) {
         _ => theme::ACCENT_LIGHT,
     };
 
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::proportional(9.5), color);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), egui::FontId::proportional(9.5), color);
     let size = egui::vec2(galley.size().x + 8.0, 14.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
 
@@ -606,9 +587,12 @@ fn build_parts(
         if word.is_empty() {
             continue;
         }
-        let url = urls
-            .get(word)
-            .or_else(|| native.iter().find(|(name, _)| name == word).map(|(_, url)| url));
+        let url = urls.get(word).or_else(|| {
+            native
+                .iter()
+                .find(|(name, _)| name == word)
+                .map(|(_, url)| url)
+        });
 
         parts.push(Part {
             text: word.to_string(),
@@ -647,8 +631,7 @@ fn role_badges(tag: &str) -> Vec<String> {
 fn readable(color: egui::Color32) -> egui::Color32 {
     const FLOOR: f32 = 150.0;
 
-    let luma =
-        0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32;
+    let luma = 0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32;
     if luma >= FLOOR {
         return color;
     }
@@ -698,7 +681,7 @@ fn irc_thread(channel: String, tx: Sender<Update>) {
     let mut stream = match TcpStream::connect(("irc.chat.twitch.tv", 6667)) {
         Ok(stream) => stream,
         Err(err) => {
-            let _ = tx.send(Update::Status(format!("chat: {err}")));
+            let _ = tx.send(Update::Status(format!("Could not connect: {err}")));
             return;
         }
     };
@@ -708,7 +691,7 @@ fn irc_thread(channel: String, tx: Sender<Update>) {
         "PASS SCHMOOPIIE\r\nNICK {nick}\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #{channel}\r\n"
     );
     if stream.write_all(hello.as_bytes()).is_err() {
-        let _ = tx.send(Update::Status("chat: could not join".to_string()));
+        let _ = tx.send(Update::Status("Could not join chat".to_string()));
         return;
     }
 
@@ -793,7 +776,7 @@ fn irc_thread(channel: String, tx: Sender<Update>) {
         }
     }
 
-    let _ = tx.send(Update::Status("chat closed".to_string()));
+    let _ = tx.send(Update::Status("Disconnected".to_string()));
 }
 
 struct Parsed {
@@ -1159,14 +1142,11 @@ pub fn probe(channel: &str, seconds: u64) {
                 let mut animated = None;
                 let mut still = None;
                 for (name, url) in urls.iter().take(25) {
-                    match load_emote(url) {
-                        Some((width, height, frames)) => {
-                            if frames > 1 && animated.is_none() {
-                                animated = Some((name.clone(), width, height, frames));
-                            }
-                            still.get_or_insert((name.clone(), width, height, frames));
+                    if let Some((width, height, frames)) = load_emote(url) {
+                        if frames > 1 && animated.is_none() {
+                            animated = Some((name.clone(), width, height, frames));
                         }
-                        None => {}
+                        still.get_or_insert((name.clone(), width, height, frames));
                     }
                     if animated.is_some() {
                         break;
@@ -1206,5 +1186,9 @@ fn load_emote(url: &str) -> Option<(u32, u32, usize)> {
         .ok()?;
 
     let (image, frames, _) = decode(&bytes, true)?;
-    Some((image.size[0] as u32 / frames as u32, image.size[1] as u32, frames))
+    Some((
+        image.size[0] as u32 / frames as u32,
+        image.size[1] as u32,
+        frames,
+    ))
 }

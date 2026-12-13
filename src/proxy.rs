@@ -1,17 +1,21 @@
 //! A tiny local HTTP proxy between mpv and Twitch.
 //!
-//! mpv is pointed at `http://127.0.0.1:<port>/playlist.m3u8`. Every time mpv
-//! reloads the playlist this fetches Twitch's current one, drops the ad
-//! segments and hands back a playlist whose segment URIs point at `/seg/<id>`
-//! on this same server. Segments are streamed through untouched, so the proxy
-//! never holds more than one of them in memory.
+//! mpv is pointed at `http://127.0.0.1:<port>/playlist.m3u8`. Twitch's current
+//! playlist is fetched a second at a time, its ad segments are dropped, and the
+//! segment URIs are pointed at `/seg/<id>` on this same server. Segments are
+//! streamed through untouched, so the proxy never holds more than one of them
+//! in memory.
 //!
 //! No network request happens while the state is locked: mpv asks for a
 //! playlist and a segment at the same time, and waiting on one behind the other
 //! was enough to make playback hitch.
+//!
+//! The playlist is refreshed by a thread of its own, once a second, and mpv is
+//! served the last one that came back. Asking Twitch while mpv waits is a stall
+//! the picture cannot buffer through: a slow answer, or one that had to be
+//! retried, used to be a hole in the middle of the stream.
 
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +25,32 @@ use std::time::{Duration, Instant};
 
 use crate::ads;
 use crate::util::resolve_url;
+
+/// How often the served playlist becomes Twitch's newest one. mpv reloads a
+/// live playlist about every target duration — two seconds on Twitch — so a
+/// little more often than that is enough to make a reload instant.
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
+/// How often a stream that has ended is asked about. It is not coming back by
+/// itself, and a tile can sit on its "stream ended" line for hours; asking once
+/// a second for the whole of that is a request nobody needs.
+const REFRESH_ENDED: Duration = Duration::from_secs(10);
+
+/// How many times one segment is fetched before the proxy gives up on it, and
+/// how long it waits between tries. A dropped connection is a hiccup on the
+/// link; a 502 handed to mpv instead is a stall it has to ride out.
+const SEGMENT_TRIES: u32 = 3;
+const SEGMENT_BACKOFF: Duration = Duration::from_millis(200);
+
+/// How many recent IDs to keep in addition to the active playlists.
+const SEGMENTS_KEPT_BEHIND: u64 = 240;
+
+/// How long a request for a playlist that has nothing in it yet is held open.
+/// A channel opened during a preroll ad has no segment to serve until the ad
+/// is over, and an empty playlist is exactly what a player reads as the end of
+/// the stream: holding the request is waiting out the ad, failing it is a
+/// stream that never starts.
+const PLAYLIST_WAIT: Duration = Duration::from_secs(35);
+const PLAYLIST_POLL: Duration = Duration::from_millis(250);
 
 pub struct Proxy {
     pub port: u16,
@@ -38,9 +68,9 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
-/// Download rate of the recent segments, which is what the auto quality uses.
-/// Timing how long each fetch took matters: measuring how often segments
-/// arrive would just measure the playback rate, not what the link can do.
+/// Download rate of the recent segments, which `RUSTICH_DEBUG` prints. It was
+/// the guess Auto quality went by once, which is why Auto sat on 720p: timing
+/// a handful of small live segments measures the link badly.
 #[derive(Default)]
 struct Speed {
     samples: VecDeque<(u64, f64)>,
@@ -48,7 +78,8 @@ struct Speed {
 
 impl Speed {
     fn push(&mut self, bytes: u64, elapsed: Duration) {
-        self.samples.push_back((bytes, elapsed.as_secs_f64().max(0.001)));
+        self.samples
+            .push_back((bytes, elapsed.as_secs_f64().max(0.001)));
         while self.samples.len() > 12 {
             self.samples.pop_front();
         }
@@ -73,13 +104,32 @@ struct Inner {
     headers: Vec<(String, String)>,
     strip_ads: bool,
     playlist: String,
-    segments: HashMap<u32, String>,
-    ids: HashMap<String, u32>,
-    next_id: u32,
-    seqs: HashMap<String, u64>,
-    next_seq: u64,
+    playlist_ids: Arc<HashSet<u64>>,
+    served_ids: Arc<HashSet<u64>>,
+    previous_served_ids: Arc<HashSet<u64>>,
+    /// Every upstream segment URL and the proxy's own number for it, handed
+    /// out in the order the URLs were first seen. That number is both the
+    /// `/seg/<id>` the playlist points at and its media sequence number.
+    ids: HashMap<String, u64>,
+    /// The reverse of `ids`, for answering `/seg/<id>`.
+    segments: HashMap<u64, String>,
+    next_id: u64,
     speed: Speed,
     snapshot: Snapshot,
+}
+
+impl Inner {
+    fn playlist_for_client(&mut self) -> String {
+        // While mpv is paused or behind, background refreshes must not age
+        // out its playlist. Keep the prior reply too for concurrent reads.
+        if !Arc::ptr_eq(&self.playlist_ids, &self.served_ids) {
+            let last = std::mem::replace(&mut self.served_ids, self.playlist_ids.clone());
+            if *last != *self.served_ids {
+                self.previous_served_ids = last;
+            }
+        }
+        self.playlist.clone()
+    }
 }
 
 struct Shared {
@@ -114,11 +164,12 @@ impl Proxy {
                 headers,
                 strip_ads,
                 playlist: String::new(),
-                segments: HashMap::new(),
+                playlist_ids: Arc::default(),
+                served_ids: Arc::default(),
+                previous_served_ids: Arc::default(),
                 ids: HashMap::new(),
+                segments: HashMap::new(),
                 next_id: 0,
-                seqs: HashMap::new(),
-                next_seq: 0,
                 speed: Speed::default(),
                 snapshot: Snapshot::default(),
             }),
@@ -129,6 +180,28 @@ impl Proxy {
         refresh(&shared)?;
 
         let stop = Arc::new(AtomicBool::new(false));
+
+        // The playlist keeps itself current, off mpv's path. A failed fetch
+        // leaves the last good playlist in place: Twitch being unreachable for
+        // a second is not a reason to stop the picture, and the segments mpv
+        // already has are fetched by id whether the playlist moved or not.
+        let refresh_shared = shared.clone();
+        let refresh_stop = stop.clone();
+        thread::spawn(move || {
+            while !refresh_stop.load(Ordering::Relaxed) {
+                let ended = match refresh_shared.inner.lock() {
+                    Ok(inner) => inner.snapshot.error.is_some(),
+                    Err(_) => break,
+                };
+
+                thread::sleep(if ended { REFRESH_ENDED } else { REFRESH_EVERY });
+                if refresh_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = refresh(&refresh_shared);
+            }
+        });
+
         let thread_shared = shared.clone();
         let thread_stop = stop.clone();
         thread::spawn(move || {
@@ -144,11 +217,7 @@ impl Proxy {
             }
         });
 
-        Ok(Proxy {
-            port,
-            shared,
-            stop,
-        })
+        Ok(Proxy { port, shared, stop })
     }
 
     pub fn url(&self) -> String {
@@ -233,41 +302,31 @@ fn apply(inner: &mut Inner, body: &str) {
     let port = inner.port;
     let strip_ads = inner.strip_ads;
 
-    // Taken out so the mapping closure can use them; put back right after.
-    let mut segments = std::mem::take(&mut inner.segments);
-    let mut ids = std::mem::take(&mut inner.ids);
-    let mut seqs = std::mem::take(&mut inner.seqs);
-    let mut next_id = inner.next_id;
-    let mut next_seq = inner.next_seq;
-
+    let mut playlist_ids = HashSet::new();
     let filtered = ads::filter(body, strip_ads, |uri| {
         let absolute = resolve_url(&base, uri);
-
-        let id = *ids.entry(absolute.clone()).or_insert_with(|| {
-            let id = next_id;
-            next_id += 1;
-            segments.insert(id, absolute.clone());
+        let id = *inner.ids.entry(absolute.clone()).or_insert_with(|| {
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.segments.insert(id, absolute);
             id
         });
-        let seq = *seqs.entry(absolute).or_insert_with(|| {
-            let seq = next_seq;
-            next_seq += 1;
-            seq
-        });
-
-        (format!("http://127.0.0.1:{port}/seg/{id}"), seq)
+        playlist_ids.insert(id);
+        (format!("http://127.0.0.1:{port}/seg/{id}"), id)
     });
 
-    inner.segments = segments;
-    inner.ids = ids;
-    inner.seqs = seqs;
-    inner.next_id = next_id;
-    inner.next_seq = next_seq;
+    if filtered.upstream_segments == 0 || filtered.segments != 0 {
+        inner.playlist = filtered.playlist;
+        // Repeated pulls of the same window should not displace an older reply.
+        if playlist_ids != *inner.playlist_ids {
+            inner.playlist_ids = Arc::new(playlist_ids);
+        }
+    }
+    prune(inner);
 
     if filtered.upstream_segments == 0 {
         // The stream ended (or went offline): hand mpv an empty playlist and let
         // it stop on its own.
-        inner.playlist = filtered.playlist;
         inner.snapshot.live = false;
         inner.snapshot.ad_break = false;
         inner.snapshot.error = Some("the stream ended".to_string());
@@ -283,10 +342,21 @@ fn apply(inner: &mut Inner, body: &str) {
         return;
     }
 
-    inner.playlist = filtered.playlist;
     inner.snapshot.live = true;
     inner.snapshot.ad_break = filtered.had_ads;
     inner.snapshot.error = None;
+}
+
+fn prune(inner: &mut Inner) {
+    let cutoff = inner.next_id.saturating_sub(SEGMENTS_KEPT_BEHIND);
+    let keep = |id: &u64| {
+        *id >= cutoff
+            || inner.playlist_ids.contains(id)
+            || inner.served_ids.contains(id)
+            || inner.previous_served_ids.contains(id)
+    };
+    inner.ids.retain(|_, id| keep(id));
+    inner.segments.retain(|id, _| keep(id));
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
@@ -315,11 +385,27 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     }
 
     if path.starts_with("/playlist.m3u8") {
-        let _ = refresh(shared);
+        // The playlist the refresher last brought back, handed over at once:
+        // mpv asking for it must never wait on Twitch. An ad break that has
+        // left nothing but ads behind it is the one thing worth waiting for,
+        // and only when there is no earlier playlist to keep serving.
+        let waited = Instant::now();
+        let body = loop {
+            let (body, waiting) = match shared.inner.lock() {
+                Ok(mut inner) => (
+                    inner.playlist_for_client(),
+                    inner.snapshot.ad_break && inner.playlist.is_empty(),
+                ),
+                Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
+            };
 
-        let body = match shared.inner.lock() {
-            Ok(inner) => inner.playlist.clone(),
-            Err(_) => return respond(&mut stream, 500, "text/plain", b"proxy state lost"),
+            if !body.is_empty() || !waiting {
+                break body;
+            }
+            if waited.elapsed() >= PLAYLIST_WAIT {
+                break body;
+            }
+            thread::sleep(PLAYLIST_POLL);
         };
 
         if body.is_empty() {
@@ -339,7 +425,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     }
 
     if let Some(rest) = path.strip_prefix("/seg/") {
-        let id: u32 = match rest
+        let id: u64 = match rest
             .split(|c: char| !c.is_ascii_digit())
             .next()
             .unwrap_or("")
@@ -359,29 +445,53 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             }
         };
 
-        let mut request = shared.agent.get(&url);
-        for (name, value) in &headers {
-            request = request.set(name, value);
-        }
-
         let started = Instant::now();
-
-        return match request.call() {
-            Ok(response) => {
-                let mut data = Vec::new();
-                if let Err(err) = response.into_reader().read_to_end(&mut data) {
-                    return respond(&mut stream, 502, "text/plain", err.to_string().as_bytes());
-                }
-                if let Ok(mut inner) = shared.inner.lock() {
-                    inner.speed.push(data.len() as u64, started.elapsed());
-                }
-                respond(&mut stream, 200, content_type(&url), &data)
-            }
-            Err(err) => respond(&mut stream, 502, "text/plain", describe(err).as_bytes()),
+        let data = match fetch_segment(shared, &url, &headers) {
+            Ok(data) => data,
+            Err(err) => return respond(&mut stream, 502, "text/plain", err.as_bytes()),
         };
+
+        if let Ok(mut inner) = shared.inner.lock() {
+            inner.speed.push(data.len() as u64, started.elapsed());
+        }
+        return respond(&mut stream, 200, content_type(&url), &data);
     }
 
     respond(&mut stream, 404, "text/plain", b"rustich proxy")
+}
+
+/// One whole segment, retried: a connection that drops mid-segment is a hiccup
+/// on the link, and mpv counting it as a failed segment is a stall.
+fn fetch_segment(
+    shared: &Shared,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let mut problem = String::new();
+
+    for attempt in 0..SEGMENT_TRIES {
+        if attempt > 0 {
+            thread::sleep(SEGMENT_BACKOFF * attempt);
+        }
+
+        let mut request = shared.agent.get(url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+
+        match request.call() {
+            Ok(response) => {
+                let mut data = Vec::new();
+                match response.into_reader().read_to_end(&mut data) {
+                    Ok(_) => return Ok(data),
+                    Err(err) => problem = err.to_string(),
+                }
+            }
+            Err(err) => problem = describe(err),
+        }
+    }
+
+    Err(problem)
 }
 
 fn content_type(url: &str) -> &'static str {
@@ -422,5 +532,59 @@ fn describe(err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, _) => format!("Twitch answered HTTP {code}"),
         ureq::Error::Transport(t) => format!("network error: {t}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn playlist_turnover_keeps_segment_ids_addressable() {
+        let mut inner = Inner {
+            port: 1234,
+            playlist_url: "https://example.com/live.m3u8".into(),
+            headers: Vec::new(),
+            strip_ads: true,
+            playlist: String::new(),
+            playlist_ids: Arc::default(),
+            served_ids: Arc::default(),
+            previous_served_ids: Arc::default(),
+            ids: HashMap::new(),
+            segments: HashMap::new(),
+            next_id: 0,
+            speed: Speed::default(),
+            snapshot: Snapshot::default(),
+        };
+        apply(&mut inner, "#EXTM3U\n#EXTINF:2,\nold.ts\n");
+        assert!(inner
+            .playlist_for_client()
+            .lines()
+            .any(|line| line.ends_with("/seg/0")));
+
+        let mut body = String::from("#EXTM3U\n");
+        for i in 0..300 {
+            writeln!(body, "#EXTINF:2,\nnew-{i}.ts").unwrap();
+        }
+        apply(&mut inner, &body);
+        assert!(inner.playlist.lines().any(|line| line.ends_with("/seg/1")));
+        assert!(inner.segments.contains_key(&1), "in the current playlist");
+        assert!(inner.segments.contains_key(&0), "in the last playlist sent");
+
+        apply(&mut inner, "#EXTM3U\n#EXTINF:2,AmazonAd\nad.ts\n");
+        assert!(inner.segments.contains_key(&1), "still served during ads");
+        assert!(inner.segments.contains_key(&0), "still in the last reply");
+
+        inner.playlist_for_client();
+        apply(&mut inner, &body);
+        inner.playlist_for_client();
+        assert!(inner.segments.contains_key(&0), "in the prior reply");
+
+        apply(&mut inner, "#EXTM3U\n#EXTINF:2,\nnext.ts\n");
+        inner.playlist_for_client();
+        apply(&mut inner, "#EXTM3U\n#EXTINF:2,\nnext.ts\n");
+        assert!(!inner.segments.contains_key(&0));
+        assert!(!inner.ids.contains_key("https://example.com/old.ts"));
     }
 }

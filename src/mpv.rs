@@ -6,9 +6,10 @@
 //! what keeps this light: no browser engine, no per-tab heaps.
 //!
 //! libmpv is loaded at runtime rather than linked, so the build needs no mpv
-//! development files: on macOS it looks for Homebrew's `libmpv.2.dylib`, on
-//! Windows for an `mpv-2.dll` / `libmpv-2.dll` next to the executable (or on
-//! PATH), and on Linux for the distribution's `libmpv.so.2`.
+//! development files: on macOS and Linux it looks next to the executable first
+//! (which is where the app bundle keeps its own copy), then in Homebrew's or the
+//! distribution's library folders; on Windows for an `mpv-2.dll` /
+//! `libmpv-2.dll` next to the executable (or on PATH).
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -166,6 +167,21 @@ mod platform {
     pub fn candidates() -> Vec<String> {
         let mut names = Vec::new();
 
+        // The folder the executable is in comes first: that is where the macOS
+        // bundle and a folder someone unzipped keep their own copy, and an app
+        // that is handed to someone else must not depend on what this Mac
+        // happens to have in /opt/homebrew. A `cargo run` build has no library
+        // there, so it falls through to the system's copy as it always did.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let dir = dir.to_string_lossy();
+                names.push(format!("{dir}/libmpv.2.dylib"));
+                names.push(format!("{dir}/libmpv.dylib"));
+                names.push(format!("{dir}/libmpv.so.2"));
+                names.push(format!("{dir}/libmpv.so"));
+            }
+        }
+
         if let Some(dir) = std::env::var_os("MPV_LIB_DIR") {
             let dir = dir.to_string_lossy().to_string();
             names.push(format!("{dir}/libmpv.2.dylib"));
@@ -253,7 +269,7 @@ mod platform {
     }
 
     pub const HINT: &str =
-        "put mpv's DLL (mpv-2.dll or libmpv-2.dll) next to rustich.exe — the release zip already contains it";
+        "put mpv's DLL (mpv-2.dll or libmpv-2.dll) next to rustich.exe — the installer already contains it";
 
     pub fn candidates() -> Vec<String> {
         ["mpv-2.dll", "libmpv-2.dll", "libmpv-1.dll", "libmpv.dll"]
@@ -373,12 +389,20 @@ impl Player {
             // Small, bounded buffers. mpv's default is 150 MiB of demuxer cache
             // and 50 MiB of seek-back history; for a live stream a dozen seconds
             // of look-ahead is plenty to ride out a hiccup, and there is nothing
-            // to seek back into.
-            ("demuxer-max-bytes", "24MiB"),
+            // to seek back into. The byte ceiling sits above what twelve seconds
+            // of a 1080p60 stream takes, so it is the seconds that bound the
+            // buffer rather than a byte cap that clips it on the busiest
+            // channels.
+            ("demuxer-max-bytes", "32MiB"),
             ("demuxer-max-back-bytes", "0"),
             ("demuxer-readahead-secs", "12"),
             ("ytdl", "no"),
             ("keep-open", "no"),
+            // A live HLS stream says it cannot be seeked, which is true of the
+            // stream and not of what mpv has already demuxed. `seek_live`
+            // needs this to work at all; without it mpv refuses the seek and
+            // the picture has to be reloaded to get to the edge.
+            ("force-seekable", "yes"),
             ("audio-client-name", "Rustich"),
             ("title", "Rustich"),
             ("user-agent", crate::twitch::UA),
@@ -469,6 +493,26 @@ impl Player {
         } else {
             Some(value != 0)
         }
+    }
+
+    /// How far the picture is behind the newest moment the stream has, in
+    /// seconds: the gap between it and the end of what is buffered.
+    ///
+    /// `demuxer-cache-time` is the timestamp of the *end* of the buffered data
+    /// rather than how much of it there is, so the gap between the two is how
+    /// far the buffer reaches past the picture. A live stream reports no
+    /// seekable range, so this is the only way to see how far behind it is.
+    pub fn live_lag(&self) -> Option<f64> {
+        let position = self.number("time-pos")?;
+        let end = self.number("demuxer-cache-time")?;
+        Some(end - position)
+    }
+
+    /// Jumps to the live edge, by asking for a moment far past the end of the
+    /// buffer: mpv clamps a seek to the newest the stream has, so this catches
+    /// up however far behind the picture had fallen, a long pause included.
+    pub fn seek_live(&self) -> bool {
+        self.command(&["seek", "1000000", "absolute"]).is_ok()
     }
 
     pub fn number(&self, name: &str) -> Option<f64> {

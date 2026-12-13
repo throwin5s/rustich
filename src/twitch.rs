@@ -212,7 +212,7 @@ pub fn resolve(channel: &str, auth_token: Option<&str>) -> Result<Vec<Variant>, 
         }
     }
 
-    let response = req.send_string(&body).map_err(|e| describe(e))?;
+    let response = req.send_string(&body).map_err(describe)?;
     let text = response
         .into_string()
         .map_err(|e| format!("could not read Twitch's answer: {e}"))?;

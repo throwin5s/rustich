@@ -23,19 +23,23 @@ pub fn now() -> (i64, i64) {
             return utc_hour();
         };
 
-        return (
-            days_from_civil(tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64),
+        (
+            days_from_civil(
+                tm.tm_year as i64 + 1900,
+                tm.tm_mon as i64 + 1,
+                tm.tm_mday as i64,
+            ),
             tm.tm_hour as i64,
-        );
+        )
     }
 
     #[cfg(windows)]
     {
         let time = windows_time();
-        return (
+        (
             days_from_civil(time.year as i64, time.month as i64, time.day as i64),
             time.hour as i64,
-        );
+        )
     }
 }
 
@@ -47,13 +51,13 @@ pub fn hour_minute() -> (i64, i64) {
             return (tm.tm_hour as i64, tm.tm_min as i64);
         }
         let (_, hour) = utc_hour();
-        return (hour, 0);
+        (hour, 0)
     }
 
     #[cfg(windows)]
     {
         let time = windows_time();
-        return (time.hour as i64, time.minute as i64);
+        (time.hour as i64, time.minute as i64)
     }
 }
 
@@ -184,7 +188,7 @@ pub fn label_day(day: i64) -> String {
 
 /// `Nov 30`, or `Sat 30` for a week, where the weekday reads better.
 pub fn label_weekday(day: i64) -> String {
-    format!("{}", WEEKDAYS[weekday(day) as usize])
+    WEEKDAYS[weekday(day) as usize].to_string()
 }
 
 /// `Dec`, or `Dec '25` when a chart spans more than a year.

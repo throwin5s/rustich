@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
 
+env:
+  RUSTICH_TWITCH_CLIENT_ID: ${{ vars.RUSTICH_TWITCH_CLIENT_ID }}
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -18,27 +21,16 @@ jobs:
       - run: cargo build --release
       - run: cargo test --release
 
-  release:
-    # Publish a Windows build from main only (not from pull requests).
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: windows
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-
       - name: Package with libmpv
         shell: bash
         run: |
           set -uo pipefail
           rm -rf package mpv-dev mpv-dev.7z
-          mkdir -p package
+          mkdir -p package dist
           cp target/release/rustich.exe package/
 
-          # Fetch the newest x86-64 libmpv and ship it in the zip, so the app
-          # runs without hunting for a DLL.
+          # Fetch the newest x86-64 libmpv and ship it next to the app, so the
+          # installer and the zip both run without hunting for a DLL.
           api=https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest
           url=$(curl -fsSL "$api" \
             | grep -o '"browser_download_url": *"[^"]*mpv-dev-x86_64-[0-9][^"]*\.7z"' \
@@ -74,7 +66,12 @@ jobs:
           Rustich - a small, ad-free Twitch player (Windows x64)
           =====================================================
 
-          Run rustich.exe, or start it already watching a channel:
+          The easy install is Rustich-windows-x64-setup.exe from the release:
+          it puts the app in %LOCALAPPDATA%\Programs\Rustich, adds a Start-menu
+          shortcut, and needs no administrator.
+
+          This folder is the portable copy: unzip it anywhere, or start it
+          already watching a channel:
 
                 rustich.exe tarik
 
@@ -94,8 +91,8 @@ jobs:
           USING IT
           --------
           Type a channel and press Enter. Space pauses, F toggles fullscreen, M
-          mutes, C shows or hides the Twitch chat, and Tab switches to the next
-          recent channel (Shift+Tab goes back). The settings page holds the
+          mutes, C shows or hides the Twitch chat, and Ctrl+Tab switches tabs
+          (Ctrl+Shift+Tab goes back). The settings page holds the
           preferred quality - Auto follows your connection - the ad switch and an
           optional Twitch token. Settings live in %APPDATA%\Rustich\config.conf
 
@@ -118,12 +115,137 @@ jobs:
 
           ls -la package
 
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 is not installed at $iscc" }
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\package" "packaging\windows\rustich.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist
+
+      - name: Smoke-test the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $target = Join-Path $env:RUNNER_TEMP "rustich-install"
+          if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+
+          $install = Start-Process -FilePath "dist\Rustich-windows-x64-setup.exe" `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$target" `
+            -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "installer exited $($install.ExitCode)" }
+
+          foreach ($name in @("rustich.exe", "Rustich.ico", "LIBMPV-NOTICE.txt", "Inter-OFL.txt")) {
+            if (-not (Test-Path (Join-Path $target $name))) { throw "the installer did not put $name in $target" }
+          }
+          if (-not (Get-ChildItem $target -Filter "*.dll")) { throw "the installer did not put libmpv in $target" }
+
+          $run = Start-Process -FilePath (Join-Path $target "rustich.exe") -ArgumentList "--help" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "the installed app exited $($run.ExitCode) on --help" }
+
+          $uninstaller = Get-ChildItem $target -Filter "unins*.exe" | Select-Object -First 1
+          if (-not $uninstaller) { throw "the installer did not write an uninstaller" }
+          $uninstall = Start-Process -FilePath $uninstaller.FullName `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "uninstaller exited $($uninstall.ExitCode)" }
+
+          # Inno's uninstaller can return while its temp clone is still finishing,
+          # so wait for the file to go instead of assuming it already has.
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Test-Path (Join-Path $target "rustich.exe")) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path (Join-Path $target "rustich.exe")) { throw "the uninstaller left the app behind" }
+
+          "installer, installed app and uninstaller all worked"
+
       - name: Zip
         shell: bash
         run: |
           set -euo pipefail
-          powershell -NoProfile -Command "Compress-Archive -Path package/* -DestinationPath rustich-windows-x64.zip -Force"
-          ls -la rustich-windows-x64.zip
+          mkdir -p dist
+          powershell -NoProfile -Command "Compress-Archive -Path package/* -DestinationPath dist/rustich-windows-x64.zip -Force"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          if-no-files-found: error
+          path: dist/*
+
+  macos:
+    # The oldest arm64 runner, not macos-latest: Homebrew's libraries are built
+    # for the macOS that builds them, and their minimum is the app bundle's.
+    # Building on the newest runner would hand out a disk image that only the
+    # newest Mac can open.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libmpv
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install mpv
+
+      - run: cargo test --release
+
+      - name: Build the app and the disk image
+        run: bash packaging/macos/make-dmg.sh
+
+      - name: Check the app's minimum and its libmpv
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=dist/Rustich.app
+          minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
+          system=$(sw_vers -productVersion)
+          echo "bundle asks for macOS $minimum; this runner is $system"
+          newest=$(printf '%s\n%s\n' "$minimum" "$system" | sort -V | tail -1)
+          if [ "$newest" != "$system" ]; then
+            echo "the bundle needs a newer macOS than the one that built it" >&2
+            exit 1
+          fi
+
+          python3 - "$app" <<'PY'
+          import ctypes
+          import os
+          import sys
+
+          lib = ctypes.CDLL(os.path.join(sys.argv[1], "Contents/MacOS/libmpv.2.dylib"))
+          lib.mpv_create.restype = ctypes.c_void_p
+          lib.mpv_initialize.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
+          player = lib.mpv_create()
+          assert player, "mpv_create returned null"
+          assert lib.mpv_initialize(player) == 0, "mpv_initialize failed"
+          lib.mpv_terminate_destroy(player)
+          print("the bundled libmpv created and initialised a player")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          if-no-files-found: error
+          path: dist/*.dmg
+
+  release:
+    # Publish from main only, and only once both installers exist.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Publish release
         shell: bash
@@ -133,42 +255,61 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag="v$version"
-          build="built from main at ${GITHUB_SHA:0:7}"
 
-          cat > release-notes.md <<NOTES
-          A small, ad-free Twitch player. This build is Windows x64 and already
-          contains libmpv, so there is nothing to install next to it.
+          {
+            echo "Rustich $version"
+            echo
+            cat <<'NOTES'
+          A small, ad-free Twitch player, now with an installer for each platform.
+
+          **macOS 15 or newer, Apple Silicon**
+
+          - `Rustich-macos-arm64.dmg` — open it, drag *Rustich* onto
+            *Applications*. The app carries libmpv and its libraries, so nothing
+            else has to be installed.
+          - The build is signed ad hoc, not notarised: the first launch needs
+            right-click → *Open*, and macOS remembers that.
+
+          **Windows 10/11 (x64)**
+
+          - `Rustich-windows-x64-setup.exe` — a per-user install (no
+            administrator prompt) into %LOCALAPPDATA%\Programs\Rustich, with a
+            Start-menu shortcut, an optional desktop one, and an uninstaller in
+            *Settings → Apps*. It already contains libmpv, and the app's own
+            updater can replace it without an administrator prompt.
+          - `rustich-windows-x64.zip` — the portable folder, and the file the
+            built-in updater downloads.
+          - SmartScreen says "Windows protected your PC" the first time because
+            the files are not code-signed: *More info* → *Run anyway*.
+
+          The app itself:
 
           - mpv does the decoding, so no browser and no Electron
           - Twitch's ad segments are stripped from the HLS playlist by a local proxy
-          - Twitch chat with 7TV, BetterTTV and FrankerFaceZ emotes, read-only
-          - Auto quality follows the connection, Tab walks through recent channels
-          - Watch time per channel in a Stats tab, volume slider in the player
-          - The controls and the strip fade when the pointer rests; the chat
-          stays, or runs in Chatterino's own window instead
-          - Built-in updater (this download is the last one you do by hand)
+          - Twitch chat with 7TV, BetterTTV and FrankerFaceZ emotes; sign in to
+            your account to send messages
+          - Live now: your Twitch follows and favorites, live channels first
+          - Auto quality follows the connection; Ctrl+Tab switches tabs
+          - Watch time per channel on the Stats screen, volume slider in the player
+          - Player controls stay visible in a window and fade only in fullscreen;
+            the chat stays, or runs in Chatterino's own window instead
+          - Built-in updater (the Windows zip and the macOS disk image are what it
+            fetches; Linux builds from source)
           - The display stays awake while a stream plays
           - no console window behind the player
-          - memory is about 220 MB with chat open while playing 1080p60 (on macOS)
-
-          \`\`\`powershell
-          rustich.exe                       # open the player
-          rustich.exe tarik                 # start watching a channel
-          rustich.exe --probe tarik         # print what would be played, no window
-          \`\`\`
-
-          SmartScreen will still warn the first time, because the executable is not
-          code-signed; "More info" then "Run anyway", or unblock the files with
-          \`Get-ChildItem -File | Unblock-File\` so it stops asking.
-
-          $build. The macOS build is the one that has actually been watched; this
-          Windows build is compiled and tested by CI but not run by the author.
           NOTES
+            echo
+            echo "Built from main at ${GITHUB_SHA:0:7}."
+          } > release-notes.md
 
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "Rustich $version (Windows x64)" --notes-file release-notes.md
+            gh release edit "$tag" --title "Rustich $version" --notes-file release-notes.md
           else
-            gh release create "$tag" --target main --title "Rustich $version (Windows x64)" --notes-file release-notes.md
+            gh release create "$tag" --target main --title "Rustich $version" --notes-file release-notes.md
           fi
-          gh release upload "$tag" rustich-windows-x64.zip --clobber
-          echo "released $tag: https://github.com/${{ github.repository }}/releases/tag/$tag"
+
+          gh release upload "$tag" \
+            dist/Rustich-macos-*.dmg \
+            dist/Rustich-windows-x64-setup.exe \
+            dist/rustich-windows-x64.zip \
+            --clobber

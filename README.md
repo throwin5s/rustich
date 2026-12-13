@@ -28,13 +28,35 @@ and the libmpv/ffmpeg code — so it does not go to zero. Everything above it is
 decode buffers and the few seconds of look-ahead. A browser tab on `twitch.tv`
 usually sits at a gigabyte or more.
 
+## Install
+
+Releases carry a double-click installer for each platform, and each one already
+contains libmpv: no Homebrew, no Rust, nothing else to install first.
+
+**macOS 15 or newer, Apple Silicon.** Open `Rustich-macos-arm64.dmg` and drag
+*Rustich* onto *Applications*. The build is signed ad hoc rather than notarised,
+so the first launch needs right-click → *Open*, or — on macOS 15 and later,
+which hides that shortcut — *System Settings → Privacy & Security → Open
+Anyway*. `xattr -dr com.apple.quarantine /Applications/Rustich.app` does the
+same from a terminal. There is no Intel build in the releases yet.
+
+**Windows 10/11 (x64).** Run `Rustich-windows-x64-setup.exe`. It installs for
+the current user only — no administrator prompt — into
+`%LOCALAPPDATA%\Programs\Rustich`, with a Start-menu shortcut, an optional
+desktop one and an uninstaller in *Settings → Apps*. The zip beside it is the
+portable folder, and the file the built-in updater downloads.
+
+Neither installer is code-signed, so each platform asks once: SmartScreen before
+the Windows setup runs (see [Windows](#windows)), Gatekeeper on the app's first
+launch (right-click above).
+
 ## Requirements
 
 - Rust (stable). On Windows that means the MSVC toolchain (the rustup default)
   with Visual Studio Build Tools, which the TLS library's C code needs.
-- libmpv, at runtime only — nothing to link against:
-  `brew install mpv` on macOS, your distribution's libmpv on Linux, and on
-  Windows the DLL that ships in the release zip.
+- libmpv, at runtime only — nothing to link against. The installers carry it;
+  a build from source wants `brew install mpv` on macOS, your distribution's
+  libmpv on Linux, and on Windows a DLL next to `rustich.exe`.
 
 libmpv is loaded at run time, so the project builds on a machine without mpv
 installed and simply reports it in the window when you press play.
@@ -57,16 +79,25 @@ needs no libmpv at all.
 Untested by me — I have only run this on macOS. The platform code is there and
 CI builds and tests it on `windows-latest`, but expect rough edges.
 
-The CI release already contains libmpv, so there are only two steps:
+The interface is the same as on macOS: the same Watch, Stats and Settings
+screens, the same player bar, and the same tab strip. Two things follow the
+platform: the title bar is the standard Windows one, and the text uses the
+bundled Inter font instead of Apple's SF Pro.
 
-1. Download `rustich-windows-x64.zip` from
-   [Releases](https://github.com/throwin5s/rustich/releases), unzip it.
-2. Run `rustich.exe` (or `rustich.exe tarik` to start on a channel).
+Releases carry a per-user installer, and it already contains libmpv:
+
+1. Download `Rustich-windows-x64-setup.exe` from
+   [Releases](https://github.com/throwin5s/rustich/releases) and run it. It
+   installs into `%LOCALAPPDATA%\Programs\Rustich` without an administrator
+   prompt, and adds a Start-menu shortcut and an entry in *Settings → Apps*.
+2. The zip beside it is the portable folder: unzip it anywhere and run
+   `rustich.exe` (or `rustich.exe tarik` to start on a channel). It is also the
+   file the built-in updater downloads.
 
 **The SmartScreen pop-up.** Windows shows "Windows protected your PC" because the
-executable is not code-signed — a certificate costs money and needs identity
-validation, so it is not signed. Click *More info → Run anyway*, or clear the
-mark that downloading put on the file first:
+installer and the executable are not code-signed — a certificate costs money and
+needs identity validation, so they are not signed. Click *More info → Run anyway*,
+or clear the mark that downloading put on the file first:
 
 ```powershell
 powershell -NoProfile -Command "Get-ChildItem -File | Unblock-File"
@@ -92,11 +123,6 @@ Hardware decoding becomes D3D11VA there instead of VideoToolbox; if the OpenGL
 render context cannot be created the player falls back to mpv's own window, and
 the status line says so.
 
-A window without a title bar gets no border to resize by on Windows, so the app
-draws its own: six points along each edge and corner. What that cannot bring back
-is Aero Snap — dragging the window into a screen edge to tile it needs the
-window's own frame, and there is none.
-
 The window is also cleared in the app's own dark, corner to corner, before any
 panel is laid on it, rather than in eframe's translucent grey.
 
@@ -115,32 +141,34 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 The window has a tab strip, and a tab is a channel or a grid of them.
 
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter: it opens
-  as a tab and starts. The `+` in the strip opens one too, and the recents are a
-  click each; the last twelve are remembered, with *Remove* per row.
-- The window has no title bar of its own: the strip is the handle. Drag the empty
-  part of it to move the window, double click it to make the window big, and the
-  `⋯` at its right end is *Minimize*, *Maximize* and *Close*. The edges and
-  corners of the window still resize it.
-- The strip floats over the picture rather than taking a row of its own, and
-  slides away when the pointer is elsewhere — a strip of channel names is the one
-  thing here that never changes for hours, and that is what burns into a screen.
-  It comes back when the pointer reaches the top of the window, and picking a tab
-  brings it down for a moment with the tab scrolled into sight. *Settings · Window
-  · Tabs* keeps it down permanently if you would rather have that.
+  as a tab and starts. **New tab** opens a channel too. Use **Manage recent
+  channels** to remove entries or clear the list.
+- Use the system title bar to move, resize, minimize, or close the window.
+- The tab strip stays visible in a normal window. In fullscreen, you can set it
+  to hide and move the pointer to the top of the window to show it again.
 - The tab strip is alive in two small ways: an accent line glides under the tab
   that is showing, and picking a tab fades its picture in over a sixth of a
   second. Both stop asking for frames the moment they land, so a still window
   paints no more than it did before.
-- Everything that can be pressed has the hand cursor — tabs, their `×`, the
-  buttons in the bar, the picture, the checks in the settings — on macOS and
+- Everything that can be pressed has the hand cursor — tabs, their **Close**
+  buttons, the buttons in the bar, the picture, the checks in the settings — on macOS and
   Windows alike.
 - Tabs are switches, not copies: `Ctrl+Tab` and `Ctrl+Shift+Tab` walk them, the
-  `×` on a tab closes it, and closing the last one leaves the home screen. A tab
+  **Close** on a tab closes it, and closing the last one leaves the home screen. A tab
   that is not showing gives its player back, so ten open tabs are never ten
   decoders — at most four players are alive at once, and a tab you come back to
   keeps its place in the strip and starts again.
 - The tabs themselves are remembered: they come back in the strip next time, and
   picking one starts it.
+- **Home** in the tab strip takes you back to the channel picker without closing
+  your tabs.
+- **Go live** in the bar (and in picture-in-picture), or `L`, skips the picture to
+  the live edge. A stream that stalled for a second plays on from where it stopped and
+  stays that second behind for as long as it is left alone — a pause is the
+  same, only longer — and nothing about the picture says so. The button asks
+  mpv for the newest moment the stream has, which it clamps to the edge, so one
+  press is the whole catch-up however far behind the picture had fallen. The
+  line under the strip says when there was nothing to skip.
 - Space pauses, `F` toggles fullscreen, `M` mutes, and `C`, `S` or `,` pick the
   right column: the chat, the watch time, the settings. A paused picture dims and
   shows a play glyph rather than looking like a stream that froze. Only the
@@ -150,14 +178,9 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   grid, clicking a picture still gives that tile the sound.
 - The shortcuts stay out of the way while a field has the keyboard, so typing a
   token cannot pause or mute anything.
-- The controls fade out after three seconds of a still pointer and come back the
-  moment it moves, and the heading over the column goes with them; only the
-  chat's own lines stay, because they are what is being read. A paused picture
-  keeps them up, and so does resting the pointer on the bar or reaching for the
-  bottom of the picture — the bottom of the column beside it is reading chat, not
-  asking for a bar. A column being open keeps nothing up: the chat used to pin
-  the bar over the picture for as long as it was there. On a narrow window they
-  wrap onto a second row instead of running off the edge.
+- Player controls stay visible in a normal window and wrap at narrow widths.
+  In fullscreen they fade when idle and come back when you move the pointer.
+  The chat heading and **Close chat** stay visible.
 - *Settings · Chat · Use Chatterino* hands the chat to Chatterino instead: `C`,
   the bar's *Chat* and the setting open the channel in that client's own window
   (`chatterino -c <channel>`), and this app never draws its column beside it.
@@ -167,27 +190,21 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   bundled: chatterino.com, and its Windows installer puts nothing on the `PATH`,
   so the folders an install lands in are looked through, and
   *Settings · Chat · Path* is there for a copy somewhere else. On macOS its app
-  bundle is found in `Applications` by name. Asking twice for one channel does
-  not open a second window on it.
-- *PiP* (or `P`) puts the video in a 420×236 window without a title bar that
-  stays on top of everything, in the bottom right: the strip, the column and the
-  badge step aside, and a short bar of its own — pause, mute, expand, stop —
-  appears when the pointer is over it. Since there is no title bar to grab, drag
-  the grip of six dots at the left of those controls to move it. *Expand* or `P`
-  puts the window back the size and place it came from, and the window keeps a
-  smaller minimum while it is in picture-in-picture so the shrink is not clamped,
-  leaves room for a taskbar at the bottom.
+  bundle is found by macOS. While a chat Rustich opened is still running, asking
+  for the same channel does not open a second window. You can reopen it after
+  closing it.
+- **Picture-in-picture** (or `P`) shrinks the video to a 420×236 window that
+  stays on top without moving it to another display. Drag the title bar to move
+  it. **Expand** or `P` restores the previous window size and position.
 - The control bar has a volume slider next to Mute; the value is remembered.
-- *Stop* gives a tab's players back but keeps its place in the strip; the `×` on
-  the tab closes it for good.
-- The window remembers the size and place it was left in, and the home screen
-  puts the settings beside the channel list once the window is wide enough for
-  both.
+- **Stop playback** keeps the tab in the strip. **Close** removes the tab.
+- The app remembers the window size. The system picks a visible position on
+  launch. Open **Settings** from Watch or the player's **More** menu.
 
 ## The grid
 
 Up to four channels in one tab: pick them on the home screen from the recents
-(one click each) or type them in, then *Watch all*. It is built to stay cheap:
+(one click each) or type them in, then choose **Watch grid**. It is built to stay cheap:
 
 - every tile is capped below the single-channel quality — 720p for two tiles,
   480p for three or four — and a lower setting of your own is kept as it is;
@@ -204,12 +221,12 @@ Up to four channels in one tab: pick them on the home screen from the recents
   that ends up with one channel becomes a channel tab again, at full quality.
 
 Click a tile — or press `1` to `4` — to give it the sound, the chat and the
-controls; the tile with the purple edge and the dot is the one you hear. Its `×`
-closes that channel, and a channel that ends says `stream ended` with a `reload`
+controls; the tile with the purple edge and the dot is the one you hear. Its
+**Remove** closes that channel, and a channel that ends says `stream ended` with a `reload`
 beside it. An empty cell in a three-channel grid is where the fourth goes, and
 the bar's *+ Channel* adds one. Watch time counts for the tile in focus, since
-that is the one with the sound. *Compact* is a single-channel mode: a 420×236
-window of four pictures would be four thumbnails.
+that is the one with the sound. **Picture-in-picture** is for a single channel:
+a 420×236 window of four pictures would be four thumbnails.
 
 ## The right column
 
@@ -219,30 +236,46 @@ picture, so no two of them can land on each other or on a tile: `C`, `S` and `,`
 it. The picture is letterboxed beside the column rather than under it.
 
 - Quality `Auto` starts at 720p and then follows what playback says rather than
-  a guess at the link: a picture that plays for eight seconds without a rebuffer
+  a guess at the link: a picture that plays half a minute without a rebuffer
   takes the next step up, up to 1080p, and one that stalls on its buffer gives
   a step back. The proxy's own download rate was that guess, and a handful of
   small live segments never measured a link's headroom — which is why `Auto` sat
-  on 720p for the whole evening. The process's memory still has a ceiling
-  (700 MB), past which it steps down whatever playback is doing. A variant
-  picked by hand is kept across reloads, and a grid's cap is left behind when
+  on 720p for the whole evening. A step reopens the player, and a player that
+  has just opened is filling its first buffer rather than failing to keep up, so
+  the first dozen seconds are not read, a stall has to last, and the variant
+  that stalled is left out of reach for four minutes. Without that the picture
+  answered its own step-down by stalling again, and walked itself down a
+  quality at a time. The process's memory still has a ceiling
+  (700 MB), past which it steps down during playback. Reloading keeps the
+  current quality, including a variant picked by hand or an Auto choice.
+  A grid's cap is left behind when
   the grid becomes one channel.
 - The bar has the same choice while a stream plays: `Auto` at the top of the
   quality selector, with the variant it settled on beside it, and the stream's
   own qualities under it. Picking one of those pins that tab (or that tile) to
   it, and picking `Auto` again hands it back.
 - Settings holds the preferred quality, the ad switch, the chat switches, whether
-  Chatterino is the chat and where it is, whether the tab strip hides itself,
-  the volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
+  Chatterino is the chat and where it is, whether the tab strip hides in
+  fullscreen, the volume and an optional Twitch OAuth token. Turbo or subscribed accounts get
   served far fewer ads server-side; the token just makes Twitch treat you as that
   account. Every row lines up the same way, so the panel reads as a list rather
   than as four different layouts stacked on top of each other.
+  On macOS and Windows, Rustich saves the token in Keychain or Credential
+  Manager. It moves an old token out of `config.conf` only after the system
+  store accepts it. If the store is locked or not available, Rustich keeps the
+  old token and reports the problem under Account. New token changes that
+  cannot be saved last only until Rustich closes. Linux has no credential store
+  integration: new tokens last for the session, and an old token stays in
+  `config.conf` until you clear the Token field. On macOS and Windows, if the
+  two stores have different tokens, Rustich uses the system token and keeps the
+  old one until you save a change in the Token field. Copies of an old
+  `config.conf` may still contain the token; revoke it if a copy was exposed.
 - A different quality brings every open stream back on the new variant; the ad
   switch applies on the next playlist reload; volume and chat switches take
   effect at once. The settings are the same ones the home screen shows, so
   nothing has to be stopped to change them.
 
-The window is dark and has no title bar; the cards and panels inside it keep
+The app is dark; the cards and panels inside it keep
 their soft rounding, and Twitch purple sits on the one button a screen is for,
 with the platform's own UI font behind it — no skin, no theme setting to fiddle
 with. The greys are picked so the small type clears the contrast a reader
@@ -279,8 +312,35 @@ token and no sign-in.
 On Windows the update installs itself: it downloads `rustich-windows-x64.zip`,
 then hands it to a small script that unpacks it once the app has exited and
 starts the new build — a running `rustich.exe` cannot be replaced from inside
-itself. On macOS and Linux the releases carry no binary, so the check only tells
-you; *release page* opens the download and you rebuild from source.
+itself. On macOS it downloads the disk image and opens it, then quits, because
+the copy in Applications cannot be replaced while it runs: drag the new app over
+and the update is done. On Linux the releases carry no binary, so the check only
+tells you; *release page* opens the download and you rebuild from source.
+
+## Packaging
+
+The two installers live in [`packaging/`](packaging) and are published by
+[`.github/workflows/build.yml`](.github/workflows/build.yml) on a push to main:
+
+- `bash packaging/macos/make-dmg.sh` builds `dist/Rustich.app` and
+  `dist/Rustich-macos-<arch>.dmg`. It takes libmpv from Homebrew and copies
+  libmpv and every library it loads into the bundle, pointing their install
+  names at `@loader_path` so the Mac the app lands on needs no Homebrew. Then it
+  signs the bundle ad hoc, because there is no certificate in this repository.
+- `packaging/windows/rustich.iss` is an Inno Setup 6 script. It installs the
+  `package/` folder the workflow stages, for the current user; Inno Setup is
+  preinstalled on GitHub's Windows runners, so CI needs nothing extra. The
+  libmpv DLL has to be in that folder or the compiler stops, which is
+  deliberate: an installer without the player is not worth shipping.
+
+The minimum macOS in the bundle is read from the libraries it copies rather
+than guessed, because Homebrew builds each one for the macOS that built it; that
+is also why the release job runs on `macos-15` rather than `macos-latest`, so
+the disk image it publishes opens on more than the newest Mac. A build made on a
+newer Mac will say so in its own `Info.plist`.
+
+`cargo build --release` on its own still produces a plain binary that finds a
+system libmpv; only the installers carry one.
 
 ## Fonts
 
@@ -304,16 +364,35 @@ real SF Pro on Windows, and it needs a copy you are licensed to use.
 
 ## Chat and emotes
 
-Chat is Twitch's IRC endpoint on port 6667, joined anonymously and read-only —
-no token, no WebSocket, no OAuth. That means you can read chat but not type in
-it; sending needs your account's token and is not implemented.
+Rustich shows the channel's real Twitch chat without asking you to sign in. To
+post from your account, select **Sign in with Twitch** in Chat or on the Watch
+screen. Open the Twitch link and approve access in your browser. Sign-in lasts
+until you close Rustich or sign out. It is separate from the optional playback token.
+
+**Live now** shows your Twitch follows and your Rustich favorites, with the live
+channels first and the rest under **Other channels**. Select a channel to watch
+it. Open **Channel actions** to save or remove a Rustich favorite, or to follow
+or unfollow on Twitch. Select **Refresh status** after you change follows.
+Favorites stay saved if you sign out, but live status needs sign-in.
+
+For builds without a Twitch app ID, register a **Public** app in the [Twitch
+Developer Console](https://dev.twitch.tv/console/apps). Enter its Client ID under
+**Set up Twitch sign-in**, or set `RUSTICH_TWITCH_CLIENT_ID` before building or
+running Rustich. For release builds in GitHub Actions, use a repository variable
+with the same name. Do not use a Client Secret.
 
 The chat is the right column, shared with the watch time and the settings, so it
-never floats over the picture and nothing can land on top of it; `C` or its `×`
-puts it away. One chat is kept per channel, three at a time, so switching tabs
+never floats over the picture and nothing can land on top of it; `C` or
+**Close chat** puts it away. One chat is kept per channel, three at a time, so switching tabs
 or tiles back and forth does not rejoin IRC or fetch the emotes again. Each line
-carries the time it arrived and the author's role (`HOST`, `MOD`, `VIP`, `SUB`),
-and a name colour too dark to read on that panel is lifted until it is.
+carries the time it arrived and the author's role (`HOST`, `MOD`, `VIP`, `SUB`)
+— a role is a small filled pill in its own colour rather than a word the size of
+the message, and the time sits in a column of its own so the names line up down
+the panel. A long message wraps under its own name instead of back to the edge,
+an emote is a little larger than the text around it, and a name colour too dark
+to read on that panel is lifted until it is. The channel's name heads the panel
+with a dot while the socket is up, a hairline under it, and the log scrolling
+on its own from the bottom; each channel keeps its own place in the log.
 Scrolling up through the log stops it following new lines, so the next one
 cannot pull the panel out from under what you are reading; scrolling back to the
 bottom starts that again. A grid shows the chat of the tile with the dot.
@@ -349,8 +428,10 @@ though it never loads the web player. Following what
 - reads the `#EXT-X-DATERANGE` blocks that are classed `twitch-stitched-ad` (or
   whose id starts with `stitched-ad-`) and treats every segment whose
   `#EXT-X-PROGRAM-DATE-TIME` falls inside one of those windows as an ad,
-- drops `#EXTINF` segments whose title contains "Amazon", and prefetch segments
-  that directly follow an ad,
+- drops `#EXTINF` segments whose title contains "Amazon", and drops
+  `#EXT-X-TWITCH-PREFETCH` entries entirely — Twitch announces the next segments
+  there before they exist on the CDN, and a player that starts at the live edge
+  lands on the newest entries of the playlist,
 - splices what is left back together with an `#EXT-X-DISCONTINUITY`, renumbers
   `#EXT-X-MEDIA-SEQUENCE` itself (so dropping segments cannot leave gaps), and
   points every segment URI at the local proxy.
@@ -375,7 +456,7 @@ itself (see the token setting above); this filter is for everyone else.
   starts it again. Its chat stays for the last three channels.
 - Most of the memory above the empty-window floor is mpv's demuxer cache. mpv
   ships with 150 MiB of cache and 50 MiB of seek-back history; `src/mpv.rs` sets
-  24 MiB, 0 and 6 seconds of look-ahead instead, which is still a few segments
+  32 MiB, 0 and 12 seconds of look-ahead instead, which is still a few segments
   ahead. Those three numbers are the knob if you want it smaller or safer on a
   bad connection.
 - Playback hitches had three causes, all fixed: the proxy used to hold its lock
@@ -383,6 +464,18 @@ itself (see the token setting above); this filter is for everyone else.
   network round trip), the look-ahead was 6 seconds, and mpv's properties were
   read 120 times a second from the frame path. Now the fetch happens outside the
   lock, the look-ahead is 12 seconds, and state is polled four times a second.
+- The proxy no longer waits on Twitch while mpv waits on the proxy: a thread of
+  its own refreshes the playlist once a second and the player is served the last
+  one that came back, a failed fetch leaves the last good playlist in place
+  rather than ending the stream, and a segment that fails is fetched twice more
+  before it is given up on. Twitch's `#EXT-X-TWITCH-PREFETCH` entries — the next
+  segments, announced before they exist on the CDN — are dropped instead of
+  being handed on as ordinary segments: a player that starts at the live edge
+  lands on the newest entries of the playlist, and one that is not there yet was
+  a failed fetch at the moment the picture began. A channel opened during a
+  preroll ad has no segment to serve until the ad is over, so its first playlist
+  request is held open for it instead of being answered with an empty playlist,
+  which a player reads as the end of the stream.
 - Watch time was under-counting by half before: it compared each step of mpv's
   position with the time since the last frame of the UI, but mpv moves that
   position once per decoded frame, at 60 Hz, while the window paints faster than

@@ -209,9 +209,7 @@ pub fn normalize_channel(input: &str) -> Option<String> {
         return None;
     }
 
-    let cut = s
-        .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t'))
-        .unwrap_or(s.len());
+    let cut = s.find(['/', '?', '#', ' ', '\t']).unwrap_or(s.len());
     let mut name = s[..cut].to_string();
     if let Some(rest) = name.strip_prefix('@') {
         name = rest.to_string();

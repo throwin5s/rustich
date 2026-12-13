@@ -10,9 +10,19 @@ use std::time::Duration;
 
 pub const REPO: &str = "throwin5s/rustich";
 
-/// The release asset for this platform, if releases carry one.
+/// The release asset for this platform, if releases carry one. The names are
+/// what `packaging/` gives each build, and an asset is found by its exact name,
+/// so renaming one there means renaming it here too.
 const ASSET: Option<&str> = if cfg!(windows) {
     Some("rustich-windows-x64.zip")
+} else if cfg!(target_os = "macos") {
+    // The release carries an Apple Silicon build; an Intel Mac is pointed at
+    // the release page rather than handed an app that cannot run.
+    if cfg!(target_arch = "aarch64") {
+        Some("Rustich-macos-arm64.dmg")
+    } else {
+        None
+    }
 } else {
     None
 };
@@ -88,10 +98,25 @@ pub fn newer(latest: &str, current: &str) -> bool {
     false
 }
 
-/// Saves the release zip into `into`, returning its path.
+/// The asset's own name, and only a plain file name: a disk image has to keep
+/// its `.dmg` extension for the Finder to mount it, and the Windows update
+/// script happily unpacks a zip under any name.
+fn asset_name(url: &str) -> &str {
+    url.rsplit('/')
+        .next()
+        .filter(|name| {
+            name.contains('.')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+        .unwrap_or("rustich-update.zip")
+}
+
+/// Saves the release asset into `into`, returning its path.
 pub fn download(url: &str, into: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(into).map_err(|err| err.to_string())?;
-    let path = into.join("rustich-update.zip");
+    let path = into.join(asset_name(url));
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -144,7 +169,19 @@ pub fn install(zip: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// Opens the downloaded disk image. The caller quits once this returns: the copy
+/// in Applications cannot be replaced while it is running, and the image's own
+/// window is what asks for the drag into place.
+#[cfg(target_os = "macos")]
+pub fn install(dmg: &Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(dmg)
+        .status()
+        .map_err(|err| format!("could not open the downloaded disk image: {err}"))?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn install(_zip: &Path) -> Result<(), String> {
     Err("this platform updates from source: pull and rebuild".to_string())
 }
@@ -167,6 +204,32 @@ pub fn open(page: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_files_keep_the_asset_name() {
+        assert_eq!(
+            asset_name("https://example.com/download/v1/Rustich-macos-arm64.dmg"),
+            "Rustich-macos-arm64.dmg"
+        );
+        assert_eq!(
+            asset_name("https://example.com/rustich-windows-x64.zip"),
+            "rustich-windows-x64.zip"
+        );
+    }
+
+    #[test]
+    fn a_url_that_is_not_a_file_name_falls_back() {
+        assert_eq!(asset_name("https://example.com/"), "rustich-update.zip");
+        assert_eq!(
+            asset_name("https://example.com/download?file=a.dmg"),
+            "rustich-update.zip"
+        );
+        assert_eq!(
+            asset_name("https://example.com/../../etc/passwd"),
+            "rustich-update.zip"
+        );
+        assert_eq!(asset_name(""), "rustich-update.zip");
+    }
 
     #[test]
     fn versions_compare_by_number() {

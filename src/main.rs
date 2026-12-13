@@ -3,21 +3,23 @@
 // parent terminal again for the modes that print something.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod account;
 mod ads;
 mod app;
+mod auto;
 mod awake;
 mod chat;
 mod chatterino;
 mod clock;
+mod config;
 mod fonts;
 mod mem;
-mod stats;
-mod theme;
-mod update;
-mod config;
 mod mpv;
 mod proxy;
+mod stats;
+mod theme;
 mod twitch;
+mod update;
 mod util;
 
 use std::io::{Read, Write};
@@ -90,24 +92,21 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // The size and place the window was left in, so it does not have to be
-    // dragged back out of the corner every launch.
-    let config = config::Config::load();
-    // No title bar: the tab strip is the window's handle now, which is what the
-    // app looks like rather than the platform's chrome sitting on top of it.
-    // The strip carries the window's own menu (minimize, maximize, close).
+    let saved_window = config::Config::load_window();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(eframe::egui::vec2(1040.0, 660.0))
         .with_min_inner_size(eframe::egui::vec2(560.0, 420.0))
-        .with_decorations(false)
+        .with_decorations(true)
         .with_title("Rustich");
-    if let Some([x, y, width, height]) = config.window {
-        // The size is the content's and the place is the window's, and a
-        // position may be negative on a monitor left of or above the main one:
-        // clamping it to zero would move the window back on every launch.
-        viewport = viewport
-            .with_inner_size(eframe::egui::vec2(width.max(560.0), height.max(420.0)))
-            .with_position(eframe::egui::pos2(x, y));
+    // The window's own icon (Windows and Linux; on macOS the dock reads the
+    // app bundle's). It is compiled in, so the portable folder has it too.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    if let Some([_, _, width, height]) = saved_window {
+        // Let the window manager pick a visible position if the displays changed.
+        viewport =
+            viewport.with_inner_size(eframe::egui::vec2(width.max(560.0), height.max(420.0)));
     }
 
     let options = eframe::NativeOptions {
@@ -130,7 +129,11 @@ fn main() -> eframe::Result<()> {
         "Rustich",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::App::new(cc, autoplay.clone(), channels.clone())))
+            Ok(Box::new(app::App::new(
+                cc,
+                autoplay.clone(),
+                channels.clone(),
+            )))
         }),
     )
 }
@@ -153,11 +156,16 @@ fn attach_console() {
 fn print_help() {
     println!("rustich - a small, ad-free Twitch player");
     println!();
-    println!("usage: rustich [channel]          open the player, optionally already watching a channel");
+    println!(
+        "usage: rustich [channel]          open the player, optionally already watching a channel"
+    );
     println!("       rustich --probe <channel>  resolve a channel and show what would be played");
     println!("       rustich --chat <channel>   print a few chat lines and the emotes found");
     println!("       rustich --multi a,b,c      open several channels in a grid, four at most");
     println!("       rustich --check            ask GitHub for the latest release");
+    println!();
+    println!("The macOS and Windows installers already contain libmpv; a build from");
+    println!("source finds it with `brew install mpv`, or next to the executable.");
 }
 
 /// Prints what the app would play for a channel: the variants, the playlist the
@@ -195,10 +203,7 @@ fn probe_channel(input: &str) {
             "Referer".to_string(),
             "https://player.twitch.tv/".to_string(),
         ),
-        (
-            "Origin".to_string(),
-            "https://player.twitch.tv".to_string(),
-        ),
+        ("Origin".to_string(), "https://player.twitch.tv".to_string()),
     ];
 
     let proxy = match proxy::Proxy::start(chosen.url.clone(), headers, true) {
@@ -273,6 +278,9 @@ fn http_get(port: u16, path: &str) -> (String, Vec<u8>) {
 
 fn auth_token() -> Option<String> {
     let config = config::Config::load();
+    if let Some(notice) = config.auth_storage_notice() {
+        eprintln!("{notice}");
+    }
     if config.auth.trim().is_empty() {
         None
     } else {
