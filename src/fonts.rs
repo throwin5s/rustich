@@ -20,6 +20,10 @@ const INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
 /// The font that ended up being used, for `RUSTICH_DEBUG`.
 pub fn install(ctx: &egui::Context) -> Option<String> {
     let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("fa-solid".into(), Arc::new(egui::FontData::from_static(
+        include_bytes!("../assets/fa-solid-900.ttf"),
+    )));
+    fonts.families.insert(egui::FontFamily::Name("icons".into()), vec!["fa-solid".into()]);
 
     let Some((name, path, bytes)) = load() else {
         ctx.set_fonts(fonts);

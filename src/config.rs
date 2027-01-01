@@ -25,6 +25,7 @@ pub struct Config {
     /// Whether the chat is Chatterino's own window rather than the column this
     /// app draws. Neither is ever on screen at once: they are the same messages.
     pub chatterino: bool,
+    pub browser_chat: bool,
     /// Where Chatterino's executable is, when it is not where it installs
     /// itself: its Windows installer puts nothing on the `PATH`.
     pub chatterino_path: String,
@@ -75,6 +76,7 @@ impl Default for Config {
             animate_emotes: true,
             animate_messages: true,
             chatterino: false,
+            browser_chat: false,
             chatterino_path: String::new(),
             hide_tabs: true,
             recents: Vec::new(),
@@ -228,6 +230,7 @@ impl Config {
                 "auto_update" => config.auto_update = value == "1",
                 "animate_emotes" => config.animate_emotes = value == "1",
                 "animate_messages" => config.animate_messages = value == "1",
+                "browser_chat" => config.browser_chat = value == "1",
                 "chatterino" => config.chatterino = value == "1",
                 "chatterino_path" => config.chatterino_path = value.to_string(),
                 "hide_tabs" => config.hide_tabs = value == "1",
@@ -332,6 +335,7 @@ impl Config {
             "chatterino={}\n",
             if self.chatterino { 1 } else { 0 }
         ));
+        out.push_str(&format!("browser_chat={}\n", self.browser_chat as u8));
         if !self.chatterino_path.trim().is_empty() {
             out.push_str(&format!(
                 "chatterino_path={}\n",
@@ -819,6 +823,17 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         dir.join("config.conf")
+    }
+
+    #[test]
+    fn browser_chat_is_opt_in_and_persists() {
+        let path = preferences();
+        let mut config = Config::load_from(Some(&path), || Ok(None), |_| Ok(()));
+        assert!(!config.browser_chat);
+        config.browser_chat = true;
+        config.save_to(Some(&path), |_| Ok(()));
+        assert!(Config::load_from(Some(&path), || Ok(None), |_| Ok(())).browser_chat);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

@@ -80,6 +80,7 @@ mkdir -p "$bundle_lib" "$app/Contents/Resources"
 cp target/release/rustich "$bundle_lib/Rustich"
 chmod 755 "$bundle_lib/Rustich"
 cp assets/icon.icns "$app/Contents/Resources/AppIcon.icns"
+cp assets/FontAwesome-LICENSE.txt "$app/Contents/Resources/FontAwesome-LICENSE.txt"
 
 # --- libmpv and everything it loads -----------------------------------------
 # A Homebrew libmpv points at /opt/homebrew/... for each library it needs, and

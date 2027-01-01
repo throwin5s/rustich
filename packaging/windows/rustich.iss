@@ -1,6 +1,6 @@
 ; Rustich for Windows, packed by Inno Setup 6.
 ;
-;   ISCC.exe /DAppVersion=0.8.0 /DSourceDir=...\package packaging\windows\rustich.iss
+;   ISCC.exe /DAppVersion=0.8.1 /DSourceDir=...\package packaging\windows\rustich.iss
 ;
 ; CI passes the version and the folder the build was staged in; the defaults
 ; let the script run from a checkout. The install is per user and needs no
@@ -48,7 +48,6 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
-AllowNoIcons=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -66,12 +65,19 @@ Source: "{#SourceDir}\LIBMPV-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; libmpv is GPL licensed; its licence travels with it when the build has one.
 Source: "{#SourceDir}\COPYING*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\Inter-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\FontAwesome-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\icon.ico"; DestDir: "{app}"; DestName: "Rustich.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\Rustich.ico"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\Rustich.ico"; WorkingDir: "{app}"; Comment: "Rustich - ad-free Twitch player"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\Rustich.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\Rustich.ico"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Registry]
+; Windows Run and Start-menu search resolve "rustich" through App Paths, even
+; before the search index catches up with a newly written shortcut.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\rustich.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\rustich.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

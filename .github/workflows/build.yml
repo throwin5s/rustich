@@ -67,8 +67,9 @@ jobs:
           =====================================================
 
           The easy install is Rustich-windows-x64-setup.exe from the release:
-          it puts the app in %LOCALAPPDATA%\Programs\Rustich, adds a Start-menu
-          shortcut, and needs no administrator.
+          it puts the app in %LOCALAPPDATA%\Programs\Rustich, adds a Rustich
+          Start-menu folder (press the Windows key and type Rustich to find it),
+          and needs no administrator.
 
           This folder is the portable copy: unzip it anywhere, or start it
           already watching a channel:
@@ -112,6 +113,7 @@ jobs:
 
           # The bundled Inter font travels with its licence.
           cp assets/Inter-LICENSE.txt package/Inter-OFL.txt
+          cp assets/FontAwesome-LICENSE.txt package/FontAwesome-LICENSE.txt
 
           ls -la package
 
@@ -274,9 +276,10 @@ jobs:
 
           - `Rustich-windows-x64-setup.exe` — a per-user install (no
             administrator prompt) into %LOCALAPPDATA%\Programs\Rustich, with a
-            Start-menu shortcut, an optional desktop one, and an uninstaller in
-            *Settings → Apps*. It already contains libmpv, and the app's own
-            updater can replace it without an administrator prompt.
+            Start-menu shortcut (press Windows and type **Rustich** to launch
+            it), an optional desktop one, and an uninstaller in *Settings →
+            Apps*. It already contains libmpv, and the app's own updater can
+            replace it without an administrator prompt.
           - `rustich-windows-x64.zip` — the portable folder, and the file the
             built-in updater downloads.
           - SmartScreen says "Windows protected your PC" the first time because

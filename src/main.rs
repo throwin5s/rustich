@@ -149,6 +149,9 @@ fn main() -> eframe::Result<()> {
         })
         .unwrap_or_default();
 
+    #[cfg(all(windows, not(debug_assertions)))]
+    ensure_start_menu_shortcut();
+
     eframe::run_native(
         "Rustich",
         options,
@@ -160,6 +163,64 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+/// Makes a portable copy show up in Windows Search too: a Start Menu shortcut
+/// and the per-user App Paths registration the installer also writes. Only
+/// runs when the shortcut is missing, so an installer's own shortcut is left
+/// alone and later launches cost nothing.
+#[cfg(all(windows, not(debug_assertions)))]
+fn ensure_start_menu_shortcut() {
+    use std::os::windows::process::CommandExt;
+
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let shortcut = std::path::PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs\Rustich\Rustich.lnk");
+    if shortcut.exists() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(folder) = exe.parent() else {
+        return;
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'
+$group=Join-Path ([Environment]::GetFolderPath('Programs')) 'Rustich'
+$null=New-Item -ItemType Directory -Path $group -Force
+$shell=New-Object -ComObject WScript.Shell
+$shortcut=$shell.CreateShortcut((Join-Path $group 'Rustich.lnk'))
+$shortcut.TargetPath=$env:RUSTICH_SHORTCUT_EXE
+$shortcut.WorkingDirectory=$env:RUSTICH_SHORTCUT_DIR
+$shortcut.IconLocation="$env:RUSTICH_SHORTCUT_EXE,0"
+$shortcut.Description='Rustich - ad-free Twitch player'
+$shortcut.Save()
+$key='HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\rustich.exe'
+$null=New-Item -Path $key -Force
+Set-Item -Path $key -Value $env:RUSTICH_SHORTCUT_EXE
+$null=New-ItemProperty -Path $key -Name 'Path' -Value $env:RUSTICH_SHORTCUT_DIR -PropertyType String -Force"#;
+    let powershell = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let _ = std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("RUSTICH_SHORTCUT_EXE", &exe)
+        .env("RUSTICH_SHORTCUT_DIR", folder)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 /// Release builds on Windows are GUI apps, so they have no console of their own.

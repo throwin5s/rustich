@@ -89,10 +89,14 @@ Releases carry a per-user installer, and it already contains libmpv:
 1. Download `Rustich-windows-x64-setup.exe` from
    [Releases](https://github.com/throwin5s/rustich/releases) and run it. It
    installs into `%LOCALAPPDATA%\Programs\Rustich` without an administrator
-   prompt, and adds a Start-menu shortcut and an entry in *Settings → Apps*.
+   prompt, creates a **Rustich** Start-menu folder and shortcut, registers
+   *App Paths*, and adds an entry in *Settings → Apps*. Press Windows and type
+   **Rustich** to find and launch it.
 2. The zip beside it is the portable folder: unzip it anywhere and run
    `rustich.exe` (or `rustich.exe tarik` to start on a channel). It is also the
-   file the built-in updater downloads.
+   file the built-in updater downloads. On first launch the portable copy adds
+   the same Start-menu shortcut and registration, so Windows Search finds it
+   too.
 
 **The SmartScreen pop-up.** Windows shows "Windows protected your PC" because the
 installer and the executable are not code-signed — a certificate costs money and
@@ -405,10 +409,14 @@ has a switch for that and a *check now* button, and `rustich --check` prints the
 same thing from a terminal. The repository is public, so the check needs no
 token and no sign-in.
 
-On Windows the update installs itself: it downloads `rustich-windows-x64.zip`,
-then hands it to a small script that unpacks it once the app has exited and
-starts the new build — a running `rustich.exe` cannot be replaced from inside
-itself. On macOS it downloads the disk image and opens it, then quits, because
+When a newer build is found, an **Update** button appears in the strip and the
+Settings panel shows the version. On Windows the update installs itself: it
+downloads `rustich-windows-x64.zip` with progress, checks the download against
+the release's size, SHA-256 checksum and zip structure, then hands it to a
+small script that unpacks it into a staging folder once the app has exited,
+verifies `rustich.exe` is there, replaces the files, refreshes the Start-menu
+shortcut and App Paths entry, and starts the new build — a running
+`rustich.exe` cannot be replaced from inside itself. On macOS it downloads the disk image and opens it, then quits, because
 the copy in Applications cannot be replaced while it runs: drag the new app over
 and the update is done. On Linux the releases carry no binary, so the check only
 tells you; *release page* opens the download and you rebuild from source.
@@ -451,6 +459,10 @@ License (`assets/Inter.ttf`, licence in `assets/Inter-LICENSE.txt` and in the
 release zip), which is the usual open stand-in for SF Pro — same tall x-height
 and tight spacing, close enough that most people do not spot the swap.
 
+The player and navigation icons are drawn from **Font Awesome Free 6.7.2 Solid**,
+bundled as a font (`assets/fa-solid-900.ttf`, licence in
+`assets/FontAwesome-LICENSE.txt`), so they render the same on every platform.
+
 A font you drop into `<settings>/fonts/` still beats both:
 `%APPDATA%\Rustich\fonts` on Windows,
 `~/Library/Application Support/Rustich/fonts` on macOS and
@@ -459,6 +471,8 @@ font, alphabetically first if there are several. That is the only way to get
 real SF Pro on Windows, and it needs a copy you are licensed to use.
 
 ## Chat and emotes
+
+For Twitch’s own interface, enable **Settings → Chat → Official Twitch chat in browser**. Press **C** or click Chat on a live stream to open the focused channel’s popout. Sign in to Twitch and enable the 7TV extension in your default browser. This uses your browser account, not Rustich’s sign-in.
 
 Rustich shows the channel's real Twitch chat without asking you to sign in. To
 post from your account, select **Sign in with Twitch** in Chat or on the Watch

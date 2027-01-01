@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -831,27 +832,9 @@ impl TwitchUi {
 
     fn compose(&mut self, ui: &mut egui::Ui, channel: &str) {
         let Some(account) = self.account.clone() else {
-            // Compact single-row footer when signed out so read-only chat keeps
-            // its vertical room. Full Twitch setup lives in Settings.
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("Sign in from Settings to chat")
-                                .small()
-                                .color(theme::FAINT),
-                        )
-                        .truncate(),
-                    );
-                },
-                |ui| {
-                    ui.hyperlink_to(
-                        egui::RichText::new("Popout ↗").small(),
-                        format!("https://www.twitch.tv/popout/{channel}/chat"),
-                    );
-                },
-            );
+            ui.hyperlink_to("Open official Twitch chat ↗", format!("https://www.twitch.tv/popout/{channel}/chat"))
+                .on_hover_text("Uses your browser's Twitch login and 7TV extension");
+            self.account_controls(ui, false);
             return;
         };
         egui::Sides::new().shrink_left().show(
@@ -1043,6 +1026,8 @@ pub struct App {
     watch_at: Instant,
     update_rx: Option<Receiver<Result<Release, String>>>,
     download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    download_progress: Arc<AtomicU64>,
+    download_total: u64,
     release: Option<Release>,
     update_status: String,
     /// How visible the controls are, 0 to 1.
@@ -1118,7 +1103,7 @@ impl App {
 
         // Chatterino, when the settings ask for it, is the chat: the column this
         // app draws does not open on launch to sit empty beside its window.
-        let panel = if config.chatterino {
+        let panel = if config.chatterino || config.browser_chat {
             Panel::None
         } else {
             Panel::Chat
@@ -1136,6 +1121,8 @@ impl App {
             watch_at: Instant::now(),
             update_rx: None,
             download_rx: None,
+            download_progress: Arc::new(AtomicU64::new(0)),
+            download_total: 0,
             release: None,
             update_status: format!("Rustich {}", update::current()),
             chrome: 0.0,
@@ -1229,11 +1216,12 @@ impl App {
         if self.download_rx.is_some() {
             return;
         }
-        let Some(url) = self
-            .release
-            .as_ref()
-            .and_then(|release| release.asset.clone())
-        else {
+        let Some((url, digest, size)) = self.release.as_ref().and_then(|release| {
+            release
+                .asset
+                .clone()
+                .map(|url| (url, release.digest.clone(), release.size.unwrap_or(0)))
+        }) else {
             return;
         };
         let Some(dir) = crate::config::directory().map(|dir| dir.join("update")) else {
@@ -1241,11 +1229,19 @@ impl App {
         };
 
         self.update_status = "downloading the new build…".to_string();
+        let progress = Arc::new(AtomicU64::new(0));
+        self.download_progress = Arc::clone(&progress);
+        self.download_total = size;
 
         let (sender, receiver) = mpsc::channel();
         self.download_rx = Some(receiver);
         std::thread::spawn(move || {
-            let _ = sender.send(update::download(&url, &dir));
+            let _ = sender.send(update::download(
+                &url,
+                &dir,
+                digest.as_deref(),
+                Some(&progress),
+            ));
         });
     }
 
@@ -1709,7 +1705,7 @@ impl App {
         }
 
         if one_left {
-            if self.panel == Panel::None && !self.config.chatterino {
+            if self.panel == Panel::None && !self.config.chatterino && !self.config.browser_chat {
                 self.panel = Panel::Chat;
             }
             self.restart(index, 0, Reopen::Default);
@@ -2482,7 +2478,8 @@ impl App {
         if let Some(receiver) = self.update_rx.take() {
             match receiver.try_recv() {
                 Ok(Ok(release)) => {
-                    self.update_status = if update::newer(&release.version, update::current()) {
+                    let newer = update::newer(&release.version, update::current());
+                    self.update_status = if newer {
                         format!(
                             "{} is out; this build is {}",
                             release.version,
@@ -2491,6 +2488,12 @@ impl App {
                     } else {
                         format!("up to date ({})", update::current())
                     };
+                    if newer {
+                        self.message(format!(
+                            "Rustich {} is available — click Update to install",
+                            release.version
+                        ));
+                    }
                     self.release = Some(release);
                 }
                 Ok(Err(err)) => self.update_status = format!("update check failed: {err}"),
@@ -2506,21 +2509,28 @@ impl App {
 
         if let Some(receiver) = self.download_rx.take() {
             match receiver.try_recv() {
-                Ok(Ok(path)) => match update::install(&path) {
-                    Ok(()) => {
-                        // The unpacking script waits for this process to go.
-                        self.stats.save();
-                        self.config.save();
-                        std::process::exit(0);
+                Ok(Ok(path)) => {
+                    self.download_progress.store(0, Ordering::Relaxed);
+                    match update::install(&path) {
+                        Ok(()) => {
+                            // The unpacking script waits for this process to go.
+                            self.stats.save();
+                            self.config.save();
+                            std::process::exit(0);
+                        }
+                        Err(err) => self.update_status = err,
                     }
-                    Err(err) => self.update_status = err,
-                },
-                Ok(Err(err)) => self.update_status = err,
+                }
+                Ok(Err(err)) => {
+                    self.download_progress.store(0, Ordering::Relaxed);
+                    self.update_status = err;
+                }
                 Err(TryRecvError::Empty) => {
                     self.download_rx = Some(receiver);
-                    ctx.request_repaint_after(Duration::from_millis(200));
+                    ctx.request_repaint_after(Duration::from_millis(120));
                 }
                 Err(TryRecvError::Disconnected) => {
+                    self.download_progress.store(0, Ordering::Relaxed);
                     self.update_status = "download failed".to_string();
                 }
             }
@@ -3001,6 +3011,16 @@ impl App {
                 self.activate(next);
             }
             Action::Panel(panel) => {
+                if panel == Panel::Chat && self.config.browser_chat {
+                    if self.active_is_vod() {
+                        self.message("Past broadcasts do not include chat replay.");
+                    } else if let Some(channel) = self.shown_channel() {
+                        ctx.open_url(egui::OpenUrl::new_tab(format!(
+                            "https://www.twitch.tv/popout/{channel}/chat"
+                        )));
+                    }
+                    return;
+                }
                 if panel == Panel::Chat && self.config.chatterino {
                     // Chatterino is the chat, so the button opens its window
                     // rather than a column this app would never draw.
@@ -3985,7 +4005,18 @@ impl App {
 
         theme::section(ui, "CHAT");
         ui.scope(|ui| {
-            theme::setting(ui, "Chat", |ui| {
+            theme::setting(ui, "Chat destination", |ui| {
+                if ui.checkbox(&mut self.config.browser_chat, "Official Twitch chat in browser").changed() {
+                    self.dirty = true;
+                    if self.config.browser_chat {
+                        self.config.chatterino = false;
+                        self.chats.clear();
+                    }
+                }
+                if self.config.browser_chat {
+                    ui.label("Press C to open Twitch. Sign in and enable 7TV in your default browser.");
+                    return;
+                }
                 if ui
                     .checkbox(&mut self.config.chatterino, "Use Chatterino")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4257,20 +4288,26 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let downloading = self.download_rx.is_some();
+                let label = if downloading {
+                    let done = self.download_progress.load(Ordering::Relaxed);
+                    if self.download_total > 0 {
+                        format!(
+                            "Downloading… {}%",
+                            (done.min(self.download_total) * 100 / self.download_total)
+                        )
+                    } else {
+                        "Downloading…".to_string()
+                    }
+                } else {
+                    "Download and install".to_string()
+                };
                 if self
                     .release
                     .as_ref()
                     .map(|release| release.asset.is_some())
                     .unwrap_or(false)
                     && ui
-                        .add_enabled(
-                            !downloading,
-                            if downloading {
-                                theme::primary("Downloading…")
-                            } else {
-                                theme::primary("Download and install")
-                            },
-                        )
+                        .add_enabled(!downloading, theme::primary(&label))
                         .on_disabled_hover_text("Downloading the new build…")
                         .clicked()
                 {
@@ -4376,6 +4413,19 @@ impl App {
         }
 
         let slide = (1.0 - self.strip) * STRIP_SLIDE;
+        let mut start_update = false;
+        let update_version = self
+            .release
+            .as_ref()
+            .filter(|release| update::newer(&release.version, update::current()))
+            .map(|release| release.version.clone());
+        let update_downloading = self.download_rx.is_some();
+        let update_percent = if update_downloading && self.download_total > 0 {
+            let done = self.download_progress.load(Ordering::Relaxed);
+            Some((done.min(self.download_total) * 100 / self.download_total).to_string())
+        } else {
+            None
+        };
 
         egui::Area::new(egui::Id::unique("rustich-strip"))
             .fixed_pos(egui::pos2(content.left(), content.top() - slide))
@@ -4509,10 +4559,32 @@ impl App {
                                         });
                                 },
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if let Some(version) = update_version.as_deref() {
+                                        let label = if update_downloading {
+                                            match update_percent {
+                                                Some(pct) => format!("Updating… {pct}%"),
+                                                None => "Updating…".to_string(),
+                                            }
+                                        } else {
+                                            format!("Update {version}")
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                !update_downloading,
+                                                theme::primary(&label),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Download Rustich {version}, restart and update"
+                                            ))
+                                            .clicked()
+                                        {
+                                            start_update = true;
+                                        }
+                                    }
                                     if let Some(message) = &message {
                                         ui.ctx()
                                             .request_repaint_after(Duration::from_millis(500));
-                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.set_max_width(message_max);
                                         ui.add(
                                             egui::Label::new(
@@ -4545,6 +4617,9 @@ impl App {
                 );
                 self.strip_rect = Some(strip_rect);
             });
+        if start_update {
+            *action = Some(Action::DownloadUpdate);
+        }
 
         self.ui_add(ctx, action);
     }
