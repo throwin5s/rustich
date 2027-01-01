@@ -57,7 +57,34 @@ const BUNDLE_ID: &str = "com.chatterino";
 #[cfg(target_os = "macos")]
 fn mac(channel: &str, custom: &str) -> Result<Child, String> {
     if !custom.is_empty() {
-        return spawn(Path::new(custom), channel);
+        let expanded;
+        let path = match custom.strip_prefix("~/") {
+            Some(rest) => {
+                expanded = std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(custom));
+                expanded.as_path()
+            }
+            None => Path::new(custom),
+        };
+        let is_app = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if is_app || path.is_dir() {
+            if !path.exists() {
+                return Err(format!("Chatterino was not found at {}", path.display()));
+            }
+            // A bundle is an application, not a command: ask Launch Services to
+            // open it with the channel argument, the same way as the installed
+            // app below.
+            return Command::new("/usr/bin/open")
+                .args(["-W", "-n"])
+                .arg(path)
+                .args(["--args", "-c", channel])
+                .spawn()
+                .map_err(|err| format!("could not start Chatterino: {err}"));
+        }
+        return spawn(path, channel);
     }
     if !mac_app_available() {
         return Err("Chatterino is not installed: chatterino.com".to_string());

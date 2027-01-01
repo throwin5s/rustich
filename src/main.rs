@@ -12,15 +12,21 @@ mod chat;
 mod chatterino;
 mod clock;
 mod config;
+#[cfg(target_os = "macos")]
+mod display_link;
 mod fonts;
+mod icons;
 mod mem;
 mod mpv;
 mod proxy;
 mod stats;
+mod sync;
 mod theme;
+mod toast;
 mod twitch;
 mod update;
 mod util;
+mod wifi;
 
 use std::io::{Read, Write};
 
@@ -96,8 +102,26 @@ fn main() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(eframe::egui::vec2(1040.0, 660.0))
         .with_min_inner_size(eframe::egui::vec2(560.0, 420.0))
-        .with_decorations(true)
         .with_title("Rustich");
+    // On macOS the window keeps the system's own frame: rounded corners, the
+    // shadow, and the three window buttons, with the title bar made
+    // transparent so the content runs right up under it. Anywhere else there
+    // is no frame at all.
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_decorations(true)
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(true);
+    }
+    // Windows keeps its own frame: without it the window has no title bar,
+    // no edge to drag for a resize, and no minimize, maximize or close.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     // The window's own icon (Windows and Linux; on macOS the dock reads the
     // app bundle's). It is compiled in, so the portable folder has it too.
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {

@@ -13,6 +13,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 
@@ -272,10 +273,29 @@ mod platform {
         "put mpv's DLL (mpv-2.dll or libmpv-2.dll) next to rustich.exe — the installer already contains it";
 
     pub fn candidates() -> Vec<String> {
-        ["mpv-2.dll", "libmpv-2.dll", "libmpv-1.dll", "libmpv.dll"]
-            .iter()
-            .map(|name| name.to_string())
-            .collect()
+        let dlls = ["mpv-2.dll", "libmpv-2.dll", "libmpv-1.dll", "libmpv.dll"];
+        let mut names = Vec::new();
+
+        // Check next to the executable and MPV_LIB_DIR first, matching Unix so
+        // launches from another working directory still find the bundled DLL.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let dir = dir.to_string_lossy();
+                for dll in dlls {
+                    names.push(format!("{dir}\\{dll}"));
+                }
+            }
+        }
+        if let Some(dir) = std::env::var_os("MPV_LIB_DIR") {
+            let dir = dir.to_string_lossy();
+            for dll in dlls {
+                names.push(format!("{dir}\\{dll}"));
+            }
+        }
+        for dll in dlls {
+            names.push(dll.to_string());
+        }
+        names
     }
 
     pub fn open(name: &str) -> Option<*mut c_void> {
@@ -329,7 +349,9 @@ mod platform {
         if let Some(wgl) = wgl {
             if let Ok(cname) = CString::new(name) {
                 let address = unsafe { wgl(cname.as_ptr()) };
-                if !address.is_null() {
+                // wglGetProcAddress may use 1, 2, 3 or -1 as "not found".
+                let raw = address as usize;
+                if raw > 3 && raw != usize::MAX {
                     return address;
                 }
             }
@@ -352,6 +374,18 @@ struct RenderState {
     /// The offscreen picture of one tile of a multi view; empty when the video
     /// fills the window, which is the case for one channel.
     target: Option<Target>,
+    /// How often the callback asks mpv for a new picture; `None` is every
+    /// pass, which is what a picture being watched wants.
+    interval: Option<Duration>,
+    /// When the target was last drawn from mpv, for `interval`.
+    drawn_at: Option<Instant>,
+    /// Holds the picture where it is — for a preview while the window is
+    /// being scrolled, so the frames spent scrolling only copy it.
+    held: bool,
+    /// The framebuffer egui's painter had bound when this player first drew.
+    /// Asking the driver for it on every tile of every pass makes the driver
+    /// flush its pending work, so it is read once and kept.
+    previous_fbo: Option<u32>,
 }
 
 // The pointers are only ever touched from the main thread: `handle` from the
@@ -367,7 +401,7 @@ pub struct Player {
 unsafe impl Send for Player {}
 
 impl Player {
-    pub fn new() -> Result<Player, String> {
+    pub fn new(live: bool) -> Result<Player, String> {
         let lib = lib()?;
         let handle = unsafe { (lib.create)() };
         if handle.is_null() {
@@ -398,10 +432,9 @@ impl Player {
             ("demuxer-readahead-secs", "12"),
             ("ytdl", "no"),
             ("keep-open", "no"),
-            // A live HLS stream says it cannot be seeked, which is true of the
-            // stream and not of what mpv has already demuxed. `seek_live`
-            // needs this to work at all; without it mpv refuses the seek and
-            // the picture has to be reloaded to get to the edge.
+            // A stream the container says cannot be seeked (an HLS broadcast,
+            // or a growing live stream) still allows jumping what mpv has
+            // already read; past broadcasts need that for their seek bar.
             ("force-seekable", "yes"),
             ("audio-client-name", "Rustich"),
             ("title", "Rustich"),
@@ -411,6 +444,16 @@ impl Player {
         for (name, value) in options {
             let name = cstr(name);
             let value = cstr(value);
+            unsafe {
+                (lib.set_option_string)(handle, name.as_ptr(), value.as_ptr());
+            }
+        }
+        if live {
+            // The live stream arrives at one second per second. Let mpv keep
+            // playing what has already arrived instead of pausing to build a
+            // buffer: that wait alone put the picture seconds behind.
+            let name = cstr("cache-pause");
+            let value = cstr("no");
             unsafe {
                 (lib.set_option_string)(handle, name.as_ptr(), value.as_ptr());
             }
@@ -433,6 +476,10 @@ impl Player {
                 error: None,
                 frames: 0,
                 target: None,
+                interval: None,
+                drawn_at: None,
+                held: false,
+                previous_fbo: None,
             })),
         })
     }
@@ -495,26 +542,6 @@ impl Player {
         }
     }
 
-    /// How far the picture is behind the newest moment the stream has, in
-    /// seconds: the gap between it and the end of what is buffered.
-    ///
-    /// `demuxer-cache-time` is the timestamp of the *end* of the buffered data
-    /// rather than how much of it there is, so the gap between the two is how
-    /// far the buffer reaches past the picture. A live stream reports no
-    /// seekable range, so this is the only way to see how far behind it is.
-    pub fn live_lag(&self) -> Option<f64> {
-        let position = self.number("time-pos")?;
-        let end = self.number("demuxer-cache-time")?;
-        Some(end - position)
-    }
-
-    /// Jumps to the live edge, by asking for a moment far past the end of the
-    /// buffer: mpv clamps a seek to the newest the stream has, so this catches
-    /// up however far behind the picture had fallen, a long pause included.
-    pub fn seek_live(&self) -> bool {
-        self.command(&["seek", "1000000", "absolute"]).is_ok()
-    }
-
     pub fn number(&self, name: &str) -> Option<f64> {
         let name = cstr(name);
         let mut value: f64 = 0.0;
@@ -556,6 +583,23 @@ impl Player {
     pub fn use_own_window(&self) {
         self.set_property("vo", "gpu-next");
         self.set_property("force-window", "yes");
+    }
+
+    /// Asks the paint callback for a new picture from mpv only this often.
+    /// The callback still copies the last picture on every pass, so the window
+    /// can repaint for scrolling and hover without making mpv draw each time.
+    pub fn set_frame_interval(&self, interval: Duration) {
+        if let Ok(mut state) = self.state.lock() {
+            state.interval = Some(interval);
+        }
+    }
+
+    /// Stops fresh pictures while it is set, so the passes spent scrolling
+    /// copy the frame already drawn instead of asking mpv for another one.
+    pub fn set_frames_held(&self, held: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.held = held;
+        }
     }
 
     /// The paint callback that draws the current video frame into egui's frame.
@@ -707,7 +751,9 @@ fn ensure_target(
     unsafe {
         // Whatever egui's painter had bound, so its own drawing is not moved
         // onto the window or off it by this.
-        let previous = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32;
+        let previous = *state
+            .previous_fbo
+            .get_or_insert_with(|| gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32);
 
         let texture = gl.create_texture().ok()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -798,6 +844,12 @@ fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::Paint
     if viewport.width_px <= 0 || viewport.height_px <= 0 {
         return;
     }
+    // Where egui clips this callback, in window coordinates. mpv sets the
+    // scissor box in its own target's coordinates while it renders, so the
+    // copy below has to put egui's window-space box back first or the picture
+    // is clipped to the window's bottom-left corner whenever a new frame is
+    // drawn, and only shows on passes that copy the old one.
+    let clip = info.clip_rect_in_pixels();
 
     // One channel fills the window, and mpv draws straight into it as it always
     // has. A tile of a multi view draws into a texture of its own size instead,
@@ -811,30 +863,68 @@ fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::Paint
     }
 
     // Wherever egui's painter had been drawing before this callback.
-    let previous = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32 };
+    let previous = *state
+        .previous_fbo
+        .get_or_insert_with(|| unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32 });
 
-    let Some(target) = ensure_target(state, gl, viewport.width_px, viewport.height_px) else {
-        return;
+    // A small preview goes at a frame rate of its own: the window paints
+    // again for every scroll and hover, far more often than a thumbnail
+    // needs a new picture, and asking mpv to draw on every one of those
+    // passes is what made scrolling the home screen stutter. While the screen
+    // is scrolling mpv is never asked for a picture, even when the preview's
+    // width moved a pixel because the scrollbar slid in: the old picture is
+    // copied across scaled until the scroll ends. A target of a new size is
+    // rebuilt on the next picture that is due, not on the pass that noticed
+    // the size, so a sliding scrollbar cannot trigger a burst of draws.
+    let due = !state.held
+        && match (state.interval, state.drawn_at) {
+            (Some(interval), Some(at)) => at.elapsed() >= interval,
+            _ => true,
+        };
+    let (target, source_width, source_height) = if due {
+        let Some(target) = ensure_target(state, gl, viewport.width_px, viewport.height_px) else {
+            return;
+        };
+        (target, viewport.width_px, viewport.height_px)
+    } else {
+        let Some(target) = state.target.as_ref() else {
+            return;
+        };
+        (target.fbo.0.get(), target.width, target.height)
     };
 
     unsafe {
-        // The scissor egui set is in window coordinates, where it would clip a
-        // texture that has a corner of its own.
-        gl.disable(glow::SCISSOR_TEST);
-        draw(state, gl, Some(target), viewport.width_px, viewport.height_px);
+        if due {
+            // The scissor egui set is in window coordinates, where it would clip a
+            // texture that has a corner of its own.
+            gl.disable(glow::SCISSOR_TEST);
+            draw(
+                state,
+                gl,
+                Some(target),
+                viewport.width_px,
+                viewport.height_px,
+            );
+        }
 
         // The copy reads the tile and writes the window, which are two
         // different framebuffers: one binding cannot be both ends of it.
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, framebuffer(target));
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, framebuffer(previous));
         gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(
+            clip.left_px,
+            clip.from_bottom_px,
+            clip.width_px.max(0),
+            clip.height_px.max(0),
+        );
 
         // The tile's picture, into the window at the place egui gave us.
         gl.blit_framebuffer(
             0,
             0,
-            viewport.width_px,
-            viewport.height_px,
+            source_width,
+            source_height,
             viewport.left_px,
             viewport.from_bottom_px,
             viewport.left_px + viewport.width_px,
@@ -849,19 +939,16 @@ fn render(state: &mut RenderState, gl: &glow::Context, info: eframe::egui::Paint
             info.screen_size_px[0] as i32,
             info.screen_size_px[1] as i32,
         );
+    }
 
+    if due {
+        state.drawn_at = Some(Instant::now());
     }
 }
 
 /// Draws the current frame into `target` at `width`×`height`; none means the
 /// window, drawn into wherever egui's painter had been drawing.
-fn draw(
-    state: &mut RenderState,
-    gl: &glow::Context,
-    target: Option<u32>,
-    width: i32,
-    height: i32,
-) {
+fn draw(state: &mut RenderState, gl: &glow::Context, target: Option<u32>, width: i32, height: i32) {
     unsafe {
         if let Some(target) = target {
             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer(target));

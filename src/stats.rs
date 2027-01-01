@@ -69,6 +69,10 @@ pub struct Stats {
     hours: BTreeMap<i64, HashMap<String, u64>>,
     /// Days since 1970-01-01, local.
     days: BTreeMap<i64, HashMap<String, u64>>,
+    /// Watch time from the other devices, as last read from the sync file.
+    /// It is never saved here: each device only saves its own time.
+    remote_hours: BTreeMap<i64, HashMap<String, u64>>,
+    remote_days: BTreeMap<i64, HashMap<String, u64>>,
     /// The current hour, refreshed now and then so the hot path stays cheap.
     clock: (i64, i64),
     clock_at: Instant,
@@ -82,6 +86,8 @@ impl Stats {
         let mut stats = Stats {
             hours: BTreeMap::new(),
             days: BTreeMap::new(),
+            remote_hours: BTreeMap::new(),
+            remote_days: BTreeMap::new(),
             clock: (day, hour),
             clock_at: Instant::now(),
             dirty: false,
@@ -227,6 +233,46 @@ impl Stats {
         }
     }
 
+    /// This device's own watch time, keyed the way the sync file keeps it.
+    pub fn export(&self) -> crate::sync::StatData {
+        let mut data = crate::sync::StatData::default();
+        for (hour, channels) in &self.hours {
+            let (day, hour_of_day) = (hour.div_euclid(24), hour.rem_euclid(24));
+            data.hours
+                .insert(clock::hour_key(day, hour_of_day), clean_channels(channels));
+        }
+        for (day, channels) in &self.days {
+            data.days
+                .insert(clock::day_key(*day), clean_channels(channels));
+        }
+        data
+    }
+
+    /// Replaces the watch time of the other devices. Every figure shown is
+    /// this device's own time plus these.
+    pub fn set_remote(&mut self, blocks: &[crate::sync::StatData]) {
+        self.remote_hours.clear();
+        self.remote_days.clear();
+        for block in blocks {
+            for (stamp, channels) in &block.hours {
+                if let Some((day, hour)) = parse_hour(stamp) {
+                    let row = self.remote_hours.entry(day * 24 + hour).or_default();
+                    for (channel, millis) in channels {
+                        *row.entry(channel.clone()).or_default() += millis;
+                    }
+                }
+            }
+            for (stamp, channels) in &block.days {
+                if let Some(day) = parse_day(stamp) {
+                    let row = self.remote_days.entry(day).or_default();
+                    for (channel, millis) in channels {
+                        *row.entry(channel.clone()).or_default() += millis;
+                    }
+                }
+            }
+        }
+    }
+
     /// Millis watched in the range, every channel together.
     pub fn total(&self, range: Range) -> u64 {
         self.totals(range).values().sum()
@@ -247,11 +293,7 @@ impl Stats {
         match range {
             Range::Day => (0..=hour)
                 .map(|hour_of_day| {
-                    let value = self
-                        .hours
-                        .get(&(today * 24 + hour_of_day))
-                        .map(|channels| channels.values().sum())
-                        .unwrap_or(0);
+                    let value = self.hour_sum(today * 24 + hour_of_day);
                     (format!("{hour_of_day:02}"), value)
                 })
                 .collect(),
@@ -262,11 +304,7 @@ impl Stats {
                     .rev()
                     .map(|back| {
                         let day = today - back;
-                        let value = self
-                            .days
-                            .get(&day)
-                            .map(|channels| channels.values().sum())
-                            .unwrap_or(0);
+                        let value = self.day_sum(day);
                         let label = if range == Range::Week {
                             clock::label_weekday(day)
                         } else {
@@ -282,15 +320,22 @@ impl Stats {
                 let first = if range == Range::Year {
                     last - 11
                 } else {
-                    let Some((&earliest, _)) = self.days.range(..=today).next() else {
+                    let earliest = [&self.days, &self.remote_days]
+                        .iter()
+                        .filter_map(|map| map.range(..=today).next().map(|(&day, _)| day))
+                        .min();
+                    let Some(earliest) = earliest else {
                         return Vec::new();
                     };
                     month_key(earliest).max(last - ALL_CHART_MONTHS + 1)
                 };
 
                 let mut months = vec![0; (last - first + 1) as usize];
-                for (&day, channels) in self.days.range(month_start(first)..=today) {
-                    months[(month_key(day) - first) as usize] += channels.values().sum::<u64>();
+                for map in [&self.days, &self.remote_days] {
+                    for (&day, channels) in map.range(month_start(first)..=today) {
+                        months[(month_key(day) - first) as usize] +=
+                            channels.values().sum::<u64>();
+                    }
                 }
 
                 let with_year = months.len() > 12;
@@ -312,14 +357,32 @@ impl Stats {
         self.save();
     }
 
+    fn hour_sum(&self, hour: i64) -> u64 {
+        [&self.hours, &self.remote_hours]
+            .iter()
+            .filter_map(|map| map.get(&hour))
+            .flat_map(|channels| channels.values())
+            .sum()
+    }
+
+    fn day_sum(&self, day: i64) -> u64 {
+        [&self.days, &self.remote_days]
+            .iter()
+            .filter_map(|map| map.get(&day))
+            .flat_map(|channels| channels.values())
+            .sum()
+    }
+
     fn totals(&self, range: Range) -> HashMap<String, u64> {
         let mut totals: HashMap<String, u64> = HashMap::new();
 
         if range == Range::Day {
             let (today, _) = clock::now();
-            for (_, channels) in self.hours.range(today * 24..=today * 24 + 23) {
-                for (channel, millis) in channels {
-                    *totals.entry(channel.clone()).or_default() += millis;
+            for map in [&self.hours, &self.remote_hours] {
+                for (_, channels) in map.range(today * 24..=today * 24 + 23) {
+                    for (channel, millis) in channels {
+                        *totals.entry(channel.clone()).or_default() += millis;
+                    }
                 }
             }
             return totals;
@@ -333,14 +396,24 @@ impl Stats {
             _ => i64::MIN,
         };
 
-        for (_, channels) in self.days.range(from..=today) {
-            for (channel, millis) in channels {
-                *totals.entry(channel.clone()).or_default() += millis;
+        for map in [&self.days, &self.remote_days] {
+            for (_, channels) in map.range(from..=today) {
+                for (channel, millis) in channels {
+                    *totals.entry(channel.clone()).or_default() += millis;
+                }
             }
         }
 
         totals
     }
+}
+
+fn clean_channels(channels: &HashMap<String, u64>) -> BTreeMap<String, u64> {
+    channels
+        .iter()
+        .filter(|(channel, millis)| **millis > 0 && !channel.is_empty())
+        .map(|(channel, millis)| (channel.clone(), *millis))
+        .collect()
 }
 
 fn month_key(day: i64) -> i64 {
@@ -396,6 +469,8 @@ mod tests {
         let mut stats = Stats {
             hours: BTreeMap::new(),
             days: BTreeMap::new(),
+            remote_hours: BTreeMap::new(),
+            remote_days: BTreeMap::new(),
             clock: clock::now(),
             clock_at: Instant::now(),
             dirty: false,

@@ -1,6 +1,6 @@
 ; Rustich for Windows, packed by Inno Setup 6.
 ;
-;   ISCC.exe /DAppVersion=0.7.5 /DSourceDir=...\package packaging\windows\rustich.iss
+;   ISCC.exe /DAppVersion=0.8.0 /DSourceDir=...\package packaging\windows\rustich.iss
 ;
 ; CI passes the version and the folder the build was staged in; the defaults
 ; let the script run from a checkout. The install is per user and needs no

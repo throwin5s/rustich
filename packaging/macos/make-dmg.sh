@@ -151,7 +151,10 @@ echo "==> $(printf '%s' "$copied" | wc -w | tr -d ' ') libraries are in the bund
 # than the system: saying 11.0 because the Rust binary is would promise a launch
 # that fails before the window opens. The newest requirement wins.
 minos_of() {
-    otool -l "$1" 2>/dev/null | awk '
+    # awk stops at the first match, which can close the pipe on otool before
+    # it finishes writing; under pipefail that would end the whole script, so
+    # otool's own exit is not the function's.
+    { otool -l "$1" 2>/dev/null || true; } | awk '
         /LC_BUILD_VERSION/ { build = 1; next }
         build && /minos/ { print $2; exit }
         /LC_VERSION_MIN_MACOSX/ { old = 1; next }

@@ -137,32 +137,62 @@ pub fn download(url: &str, into: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Hands the downloaded zip to a script that unpacks it once this process has
-/// gone, then starts the new build. The running executable cannot be replaced
-/// while Windows has it open, which is why this is not done in-process.
+/// Hands the downloaded zip to a hidden PowerShell process that unpacks it
+/// once this process has gone, then starts the new build. The running
+/// executable cannot be replaced while Windows has it open, which is why this
+/// is not done in-process.
+///
+/// The paths travel in Unicode environment variables, not in a `.cmd` file:
+/// cmd.exe reads batch files in the OEM code page, so a user name or install
+/// folder with non-ASCII characters would become a path that does not exist.
 #[cfg(windows)]
 pub fn install(zip: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let folder = exe
         .parent()
         .ok_or_else(|| "the executable has no folder".to_string())?;
 
-    let script = std::env::temp_dir().join("rustich-update.cmd");
-    let body = format!(
-        "@echo off\r\n\
-         ping 127.0.0.1 -n 4 >nul\r\n\
-         tar -xf \"{}\" -C \"{}\"\r\n\
-         start \"\" \"{}\"\r\n\
-         del \"%~f0\"\r\n",
-        zip.display(),
-        folder.display(),
-        exe.display()
-    );
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+        $pid_to_wait=[int]$env:RUSTICH_UPDATE_PID; \
+        $proc=Get-Process -Id $pid_to_wait -ErrorAction SilentlyContinue; \
+        $until=(Get-Date).AddSeconds(20); \
+        while ($proc -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 250; $proc=Get-Process -Id $pid_to_wait -ErrorAction SilentlyContinue }; \
+        Start-Sleep -Milliseconds 250; \
+        $zip=$env:RUSTICH_UPDATE_ZIP; $folder=$env:RUSTICH_UPDATE_DIR; $exe=$env:RUSTICH_UPDATE_EXE; \
+        $done=$false; \
+        if (Get-Command tar.exe -ErrorAction SilentlyContinue) { \
+            for ($try=0; $try -lt 20 -and -not $done; $try++) { \
+                & tar.exe -xf $zip -C $folder 2>$null; \
+                if ($LASTEXITCODE -eq 0) { $done=$true } else { Start-Sleep -Milliseconds 500 } \
+            } \
+        }; \
+        if (-not $done) { Expand-Archive -LiteralPath $zip -DestinationPath $folder -Force }; \
+        Start-Process -FilePath $exe -WorkingDirectory $folder";
 
-    std::fs::write(&script, body).map_err(|err| err.to_string())?;
-    std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(&script)
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+    std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("RUSTICH_UPDATE_PID", std::process::id().to_string())
+        .env("RUSTICH_UPDATE_ZIP", zip)
+        .env("RUSTICH_UPDATE_DIR", folder)
+        .env("RUSTICH_UPDATE_EXE", &exe)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| format!("could not start the update: {err}"))?;
 
@@ -184,21 +214,6 @@ pub fn install(dmg: &Path) -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn install(_zip: &Path) -> Result<(), String> {
     Err("this platform updates from source: pull and rebuild".to_string())
-}
-
-/// Opens a URL in the user's browser.
-pub fn open(page: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(page).spawn();
-
-    #[cfg(windows)]
-    let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", ""])
-        .arg(page)
-        .spawn();
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(page).spawn();
 }
 
 #[cfg(test)]

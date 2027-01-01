@@ -141,15 +141,30 @@ Settings and the last channel are kept in `%APPDATA%\Rustich\config.conf`.
 The window has a tab strip, and a tab is a channel or a grid of them.
 
 - Type a channel name or paste `twitch.tv/<channel>` and press Enter: it opens
-  as a tab and starts. **New tab** opens a channel too. Use **Manage recent
-  channels** to remove entries or clear the list.
-- Use the system title bar to move, resize, minimize, or close the window.
+  as a tab and starts. **New tab** opens a channel too. Recent channels on the
+  home screen are chips: click one to open it, click its **×** to forget it, or
+  **Clear** to empty the list after it asks.
+- **Past broadcasts** on the home screen lists a channel's recent streams: type
+  the channel and select **Show VODs**, then **Watch**. A past broadcast opens
+  in its own tab with a seek bar, **-10 s** and **+10 s**. Its tab is called
+  `<channel> · VOD`, it is not restored next time, and changing quality keeps
+  the place in the broadcast. Chat replay is not available: the Chat panel says
+  so instead of joining the live chat. Watch time still counts for the channel.
+- The top of the Watch screen previews the last three channels watched, each
+  playing muted at 720p or below in a small player, since it is only a
+  thumbnail. A click opens the channel, and they run only while that screen is
+  showing: opening a tab or switching to Stats or Settings lets them go.
+- The window has no frame of its own. On macOS the red, yellow and green
+  buttons sit over the top-left of the strip, which starts after them, and
+  dragging the strip's empty space moves the window; elsewhere the strip is
+  still the handle. Picture-in-picture keeps its own title bar.
 - The tab strip stays visible in a normal window. In fullscreen, you can set it
   to hide and move the pointer to the top of the window to show it again.
-- The tab strip is alive in two small ways: an accent line glides under the tab
-  that is showing, and picking a tab fades its picture in over a sixth of a
-  second. Both stop asking for frames the moment they land, so a still window
-  paints no more than it did before.
+- The top strip is one quiet toolbar the height of the window's own buttons:
+  Home and new-tab icon buttons, the tabs as pills with the showing one marked,
+  and any short status note at the right. Picking a tab still fades its picture
+  in over a sixth of a second and stops asking for frames the moment it lands,
+  so a still window paints no more than it did before.
 - Everything that can be pressed has the hand cursor — tabs, their **Close**
   buttons, the buttons in the bar, the picture, the checks in the settings — on macOS and
   Windows alike.
@@ -162,25 +177,32 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   picking one starts it.
 - **Home** in the tab strip takes you back to the channel picker without closing
   your tabs.
-- **Go live** in the bar (and in picture-in-picture), or `L`, skips the picture to
-  the live edge. A stream that stalled for a second plays on from where it stopped and
-  stays that second behind for as long as it is left alone — a pause is the
-  same, only longer — and nothing about the picture says so. The button asks
-  mpv for the newest moment the stream has, which it clamps to the edge, so one
-  press is the whole catch-up however far behind the picture had fallen. The
-  line under the strip says when there was nothing to skip.
+- **Go live** in the bar (and in picture-in-picture), or `L`, brings the picture
+  to the real stream's newest moment. Live playback uses one continuous stream
+  stitched from Twitch's segments, so there are no HLS segment waits between
+  them and the picture plays well under a second behind the broadcast, with a
+  small buffer that keeps ordinary network jitter from turning into a rebuffer.
+  **Go live** reconnects at the next live boundary when the picture has fallen
+  behind; a live stream also does this by itself after a rebuffer or when
+  playback resumes from a pause, while the pause itself is left where it is.
+  The line under the strip says when there was nothing to skip.
 - Space pauses, `F` toggles fullscreen, `M` mutes, and `C`, `S` or `,` pick the
   right column: the chat, the watch time, the settings. A paused picture dims and
   shows a play glyph rather than looking like a stream that froze. Only the
   bar's own *Pause* and *Play* pause it, and Space with them: a click on the
   picture is a click on the window — bringing it to the front, or landing beside
-  the bar — and a live stream paused by accident comes back minutes behind. In a
-  grid, clicking a picture still gives that tile the sound.
+  the bar — and a click on a live stream no longer pauses it by accident (which
+  used to leave it behind). In a grid, clicking a picture still gives that tile
+  the sound.
 - The shortcuts stay out of the way while a field has the keyboard, so typing a
   token cannot pause or mute anything.
-- Player controls stay visible in a normal window and wrap at narrow widths.
-  In fullscreen they fade when idle and come back when you move the pointer.
-  The chat heading and **Close chat** stay visible.
+- Player controls fade away when you are not using them, in a window as much as
+  in fullscreen: they are there while the pointer moves over the picture, rest in
+  the strip along its bottom where the bar lives, or a picture is paused, and
+  they come back the moment the pointer returns to the picture. Moving the pointer
+  to the chat beside it is not using them. They wrap at narrow widths. The channel
+  badge stays in a window; fullscreen hides it with the controls. The chat heading
+  and **Close chat** stay visible.
 - *Settings · Chat · Use Chatterino* hands the chat to Chatterino instead: `C`,
   the bar's *Chat* and the setting open the channel in that client's own window
   (`chatterino -c <channel>`), and this app never draws its column beside it.
@@ -190,13 +212,17 @@ The window has a tab strip, and a tab is a channel or a grid of them.
   bundled: chatterino.com, and its Windows installer puts nothing on the `PATH`,
   so the folders an install lands in are looked through, and
   *Settings · Chat · Path* is there for a copy somewhere else. On macOS its app
-  bundle is found by macOS. While a chat Rustich opened is still running, asking
+  bundle is found by macOS, and *Path* takes a `.app` bundle or an executable.
+  While a chat Rustich opened is still running, asking
   for the same channel does not open a second window. You can reopen it after
   closing it.
 - **Picture-in-picture** (or `P`) shrinks the video to a 420×236 window that
   stays on top without moving it to another display. Drag the title bar to move
   it. **Expand** or `P` restores the previous window size and position.
-- The control bar has a volume slider next to Mute; the value is remembered.
+- The control bar is one row of icon buttons — play/pause, **Go live** (or
+  -10 s / +10 s on a past broadcast), mute with a volume slider, chat, watch
+  time, settings, fullscreen and the **More** menu — each with its shortcut in
+  a tooltip. The volume is remembered.
 - **Stop playback** keeps the tab in the strip. **Close** removes the tab.
 - The app remembers the window size. The system picks a visible position on
   launch. Open **Settings** from Watch or the player's **More** menu.
@@ -302,6 +328,76 @@ Settings live in `~/Library/Application Support/Rustich/config.conf` on macOS,
 `%APPDATA%\Rustich\config.conf` on Windows and `~/.config/rustich/config.conf`
 on Linux.
 
+## Sync
+
+Settings, favorites, recent channels and watch time can stay the same on more
+than one device. **Settings · Sync** has two ways to do it; pick one on every
+device.
+
+### Wi-Fi sync (same network)
+
+This works like Rustga's device sync: no account, no server, no cloud drive.
+The devices talk to each other directly while both are open on the same Wi-Fi.
+
+1. On the first device, turn on **Sync over Wi-Fi on this network** and select
+   **Show a 6-digit code**.
+2. On the second device, turn on the same switch, type the 6-digit code, and
+   select **Link**.
+
+The code works for two minutes and one pairing. Keep it private: anyone on the
+same network who types it can sync with that device. Five wrong codes cancel
+it; show a new one to try again. After pairing, a device that typed the code
+says **Paired with <name>** and syncs about every three seconds, and when you
+select **Sync now** or change something. The device that showed the code waits
+for its paired devices. **Leave** forgets the pairing on that device; local
+settings, favorites and watch time stay.
+
+Both devices need to allow Rustich on the local network: on macOS, allow the
+Local Network prompt (or *System Settings → Privacy & Security → Local
+Network*); on Windows, allow Rustich through Windows Firewall when asked. The
+UDP broadcast that finds the device with the code uses port 47617, and the
+sync connection uses TCP 47617.
+
+Wi-Fi sync is encrypted. At pairing, the two devices make a one-time secret
+with an X25519 key exchange and mix it with the 6-digit code to make the
+pairing keys. A device on the Wi-Fi that does not know the code cannot read or
+change the pairing. Pairing then gives both devices the same random 256-bit
+group key, and every sync message is encrypted and checked with AES-256-GCM
+using keys made from that group key. The small UDP messages that find the other
+device carry no code and no sync data, and the Twitch token never goes into the
+sync document. A device that knows the code while it is shown can pair, so keep
+the code to yourself.
+
+### Folder sync
+
+Turn on **Sync through a shared folder** on each device and type the same
+folder path into **Folder** on all of them. The folder must copy between the
+devices: OneDrive, Dropbox, Google Drive, a network share, a USB stick carried
+between computers, or any folder kept in sync by a tool of your own. The folder
+must already exist. Paths starting with `~/` are read from your home folder.
+
+Rustich keeps one file there, `rustich-sync.json`:
+
+- settings (quality, volume, mute, ads, chat animation, tab hiding, live
+  alerts, updates and debug menu), each with the time it was last changed, so
+  the newest change wins; a device that turns sync on takes the file's values
+  the first time instead of overwriting them with its own defaults;
+- favorites and recent channels, with a removal remembered as well as an
+  addition, so removing a favorite or recent channel on one device removes it
+  on the others;
+- watch time per device. Each device publishes its own totals and every device
+  shows the sum, so two devices watching at once add up instead of replacing
+  each other. **Reset all** on the Stats screen clears this device's own record;
+  other devices keep theirs until they are reset too.
+
+Both ways use the same merge rules. The Twitch token, the Chatterino path, the
+Twitch client ID, open tabs, the grid list and the window size stay on each
+device. Folder sync runs about every twenty seconds and at once after a change;
+its file is plain JSON in your cloud drive, so anyone who can open that folder
+can read it. Without Wi-Fi sync or a shared folder nothing is sent anywhere,
+and both are off by default. The Settings panel shows whether the last sync
+worked and when.
+
 ## Updates
 
 Rustich asks this repository's releases for a newer build on launch — Settings
@@ -375,6 +471,17 @@ it. Open **Channel actions** to save or remove a Rustich favorite, or to follow
 or unfollow on Twitch. Select **Refresh status** after you change follows.
 Favorites stay saved if you sign out, but live status needs sign-in.
 
+While Rustich is open, a channel you follow or saved as a favorite going live
+shows a toast over the window — top right unless **Settings · Live alerts** puts
+it in another corner or the middle. It expands from a slim bar, plays a short
+chime, and opens the channel when clicked. The same settings switch the toast
+and its sound off, and **Test alert** shows one with the position and sound
+picked. Under **Settings · Debug** a test alert can name any
+channel, play the chime by itself, clear the alerts on screen, or check live
+status now; **Show while watching** keeps a **Debug** menu in the tab strip
+while a tab is open, and stays on next time Rustich starts. No notification permission is asked: Rustich paints the toast itself,
+so it also shows in fullscreen, and notices only arrive while the app is running.
+
 For builds without a Twitch app ID, register a **Public** app in the [Twitch
 Developer Console](https://dev.twitch.tv/console/apps). Enter its Client ID under
 **Set up Twitch sign-in**, or set `RUSTICH_TWITCH_CLIENT_ID` before building or
@@ -385,14 +492,25 @@ The chat is the right column, shared with the watch time and the settings, so it
 never floats over the picture and nothing can land on top of it; `C` or
 **Close chat** puts it away. One chat is kept per channel, three at a time, so switching tabs
 or tiles back and forth does not rejoin IRC or fetch the emotes again. Each line
-carries the time it arrived and the author's role (`HOST`, `MOD`, `VIP`, `SUB`)
-— a role is a small filled pill in its own colour rather than a word the size of
-the message, and the time sits in a column of its own so the names line up down
-the panel. A long message wraps under its own name instead of back to the edge,
-an emote is a little larger than the text around it, and a name colour too dark
-to read on that panel is lifted until it is. The channel's name heads the panel
-with a dot while the socket is up, a hairline under it, and the log scrolling
-on its own from the bottom; each channel keeps its own place in the log.
+carries the time it arrived, the author's badges and their name in the colour
+Twitch gives it. Badges are small filled pills in their own colours rather than
+words the size of the message — `HOST`, `MOD`, `VIP`, `SUB`, `PRIME`, `BITS`,
+`ARTIST`, `STAFF` — with the months behind a subscriber's shown on hover, and
+the name after them is one galley, so the colon sits against it and the panel
+keeps a column of names however long they are. Someone on 7TV with a badge of
+their own carries that too, fetched when their name is first seen. A `/me` line
+is drawn in the speaker's colour instead of as a sentence. The line under the
+pointer lightens, so it is easy to keep your place in a chat that will not stop
+moving, and the time sits in a column of its own so the names line up down the
+panel. A long message wraps under its own name instead of back to the edge, an
+emote is a little larger than the text around it, and a name colour too dark to
+read on that panel is brightened along its own hue until it is — a red name
+stays red rather than washing out to pink, and a name Twitch sent no colour for
+is given one from the same palette Twitch uses for those, by a hash of the
+person, so it stays the same colour from one line to the next. The channel's
+name heads the panel with a dot while the socket is up, a hairline under it, and
+the log scrolling on its own from the bottom; each channel keeps its own place
+in the log.
 Scrolling up through the log stops it following new lines, so the next one
 cannot pull the panel out from under what you are reading; scrolling back to the
 bottom starts that again. A grid shows the chat of the tile with the dot.
@@ -400,8 +518,8 @@ bottom starts that again. A grid shows the chat of the tile with the dot.
 Emotes come from 7TV, BetterTTV and FrankerFaceZ, both the global sets and the
 channel's own, with the channel's winning when a name collides; Twitch's own
 emotes are picked up from each message's `emotes` tag. Pictures are fetched when
-an emote first appears and cached as textures (at most 400, 200 messages kept,
-the last 80 drawn). Animated emotes actually animate: every frame is decoded into
+an emote first appears and cached as textures (at most 400 of them and 200
+badges, 200 messages kept, the last 80 drawn). Animated emotes actually animate: every frame is decoded into
 one texture and shown through a moving window, up to 48 frames per emote and 60
 animated emotes at a time; animated ones are fetched at 1x, which keeps all of
 that to a few MB. If a picture has not arrived yet the word is shown.
@@ -428,10 +546,9 @@ though it never loads the web player. Following what
 - reads the `#EXT-X-DATERANGE` blocks that are classed `twitch-stitched-ad` (or
   whose id starts with `stitched-ad-`) and treats every segment whose
   `#EXT-X-PROGRAM-DATE-TIME` falls inside one of those windows as an ad,
-- drops `#EXTINF` segments whose title contains "Amazon", and drops
-  `#EXT-X-TWITCH-PREFETCH` entries entirely — Twitch announces the next segments
-  there before they exist on the CDN, and a player that starts at the live edge
-  lands on the newest entries of the playlist,
+- drops `#EXTINF` segments whose title contains "Amazon", and turns
+  `#EXT-X-TWITCH-PREFETCH` entries into ordinary segments so mpv can use the
+  same live edge as Twitch's low-latency player,
 - splices what is left back together with an `#EXT-X-DISCONTINUITY`, renumbers
   `#EXT-X-MEDIA-SEQUENCE` itself (so dropping segments cannot leave gaps), and
   points every segment URI at the local proxy.
@@ -447,7 +564,7 @@ itself (see the token setting above); this filter is for everyone else.
   no link-time dependency on mpv. Hardware decoding is on (`hwdec=auto-safe`:
   VideoToolbox on macOS, D3D11VA on Windows, VAAPI on Linux).
 - If the render context ever fails to be created, the player falls back to mpv's
-  own window and says so under the tab strip. One channel draws straight into
+  own window and says so in the tab strip. One channel draws straight into
   the window; a tile of a grid (and a channel beside the right column) draws
   into a texture its own size, which is copied into place, so four pictures cost
   a quarter of the pixels each.
@@ -465,17 +582,23 @@ itself (see the token setting above); this filter is for everyone else.
   read 120 times a second from the frame path. Now the fetch happens outside the
   lock, the look-ahead is 12 seconds, and state is polled four times a second.
 - The proxy no longer waits on Twitch while mpv waits on the proxy: a thread of
-  its own refreshes the playlist once a second and the player is served the last
-  one that came back, a failed fetch leaves the last good playlist in place
-  rather than ending the stream, and a segment that fails is fetched twice more
-  before it is given up on. Twitch's `#EXT-X-TWITCH-PREFETCH` entries — the next
-  segments, announced before they exist on the CDN — are dropped instead of
-  being handed on as ordinary segments: a player that starts at the live edge
-  lands on the newest entries of the playlist, and one that is not there yet was
-  a failed fetch at the moment the picture began. A channel opened during a
-  preroll ad has no segment to serve until the ad is over, so its first playlist
-  request is held open for it instead of being answered with an empty playlist,
-  which a player reads as the end of the stream.
+  its own refreshes the playlist four times a second and a failed fetch leaves
+  the last good playlist in place rather than ending the stream. Twitch's
+  `#EXT-X-TWITCH-PREFETCH` entries — the segments being produced right now,
+  announced before they exist on the CDN — are pulled ahead into slots as the
+  bytes arrive, and the local `/live.ts` endpoint stitches the kept segments
+  into one continuous MPEG-TS stream starting at the next live boundary. A
+  continuous stream has no segment boundary for mpv's HLS demuxer to wait on,
+  and with `cache-pause` turned off for live playback mpv plays the bytes as
+  they arrive; a short play-ahead buffer, measured once Twitch starts sending
+  the first segment, keeps the picture from stalling on delivery jitter. That
+  is what puts the picture well under a second behind the broadcast instead of
+  a segment or more. **Go live**, a rebuffer or a
+  pause that has fallen behind reloads `/live.ts`, which starts again at the
+  next boundary. Past broadcasts still use the HLS playlist with
+  `#EXT-X-TARGETDURATION` set to the real segment length. A channel opened
+  during a preroll ad has no kept segment to serve until the ad is over, so
+  the request waits for the ad instead of failing with an empty stream.
 - Watch time was under-counting by half before: it compared each step of mpv's
   position with the time since the last frame of the UI, but mpv moves that
   position once per decoded frame, at 60 Hz, while the window paints faster than
@@ -507,5 +630,8 @@ itself (see the token setting above); this filter is for everyone else.
   Now the render context is freed before the core it belongs to, a callback that
   outlives its player finds nothing to draw, and a player is let go at the start
   of the next frame rather than in the middle of the one that asked for it.
-- Only live channels are supported — no VODs, no clips, no followed list. It is
-  a player, not a client.
+- Live channels and their past broadcasts (VODs) are supported. Clips are not.
+  A past broadcast's playlist is fetched once and served through the same local
+  proxy, including its fMP4 init segment, so seeking stays on Rustich's own
+  local connection; ad segments marked in the playlist are dropped the same way
+  as for a live stream.

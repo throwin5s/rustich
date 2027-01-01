@@ -1,7 +1,7 @@
 //! Twitch account access. Keep tokens in memory and separate from playback credentials.
 
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -363,6 +363,18 @@ fn mark_offline_favorites(
     Ok(())
 }
 
+/// Channels that were known offline before this check and are live now. A
+/// channel seen for the first time is only remembered, not announced.
+pub fn went_live(previous: &HashMap<String, bool>, channels: &[Channel]) -> Vec<String> {
+    channels
+        .iter()
+        .filter(|channel| {
+            channel.live == Some(true) && previous.get(&channel.login) == Some(&false)
+        })
+        .map(|channel| channel.login.clone())
+        .collect()
+}
+
 fn login_name(input: &str) -> Option<String> {
     let input = input.trim();
     (!input.is_empty()
@@ -502,6 +514,30 @@ mod tests {
         assert_eq!(channels["offline"].live, Some(false));
         assert_eq!(channels["missing"].live, None);
         assert_eq!(channels["live"].live, Some(true));
+    }
+
+    #[test]
+    fn only_channels_known_to_be_offline_go_live() {
+        let channel = |login: &str, live: Option<bool>| Channel {
+            login: login.to_owned(),
+            live,
+            followed: true,
+        };
+        let channels = [
+            channel("was_offline", Some(true)),
+            channel("was_live", Some(true)),
+            channel("first_seen", Some(true)),
+            channel("still_offline", Some(false)),
+            channel("unknown", None),
+        ];
+        let previous = [
+            ("was_offline".to_owned(), false),
+            ("was_live".to_owned(), true),
+            ("still_offline".to_owned(), false),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(went_live(&previous, &channels), ["was_offline"]);
     }
 
     #[test]

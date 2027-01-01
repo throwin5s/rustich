@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::toast::Position;
 use crate::twitch::Quality;
 
 pub struct Config {
@@ -33,6 +34,14 @@ pub struct Config {
     pub hide_tabs: bool,
     pub recents: Vec<String>,
     pub favorites: Vec<String>,
+    /// Whether a channel going live shows a toast.
+    pub live_alerts: bool,
+    /// Whether that toast plays a sound.
+    pub live_sound: bool,
+    /// Where the toast appears over the window.
+    pub toast_position: Position,
+    /// Whether the debug menu stays in the tab strip while a tab is watching.
+    pub debug_menu: bool,
     pub twitch_client_id: String,
     /// The channels a multi view opens, in the order they were picked.
     pub multi: Vec<String>,
@@ -40,6 +49,13 @@ pub struct Config {
     pub tabs: Vec<String>,
     /// Where the window was left: `x, y, width, height` in points.
     pub window: Option<[f32; 4]>,
+    /// Cross-device sync: whether it is on, the folder a cloud drive shares,
+    /// and this device's id in the sync file.
+    pub sync_enabled: bool,
+    pub sync_folder: String,
+    /// Local Wi-Fi sync with a paired device (see `crate::wifi`).
+    pub sync_wifi: bool,
+    pub device_id: String,
 }
 
 impl Default for Config {
@@ -63,10 +79,18 @@ impl Default for Config {
             hide_tabs: true,
             recents: Vec::new(),
             favorites: Vec::new(),
+            live_alerts: true,
+            live_sound: true,
+            toast_position: Position::TopRight,
+            debug_menu: false,
             twitch_client_id: String::new(),
             multi: Vec::new(),
             tabs: Vec::new(),
             window: None,
+            sync_enabled: false,
+            sync_folder: String::new(),
+            sync_wifi: false,
+            device_id: String::new(),
         }
     }
 }
@@ -87,7 +111,15 @@ pub(crate) fn directory() -> Option<PathBuf> {
         std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Rustich"))
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "ios")]
+    {
+        // The app's own sandbox: HOME is the container, Documents is its
+        // user-visible folder (so Files and device backups see it).
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Documents").join("Rustich"))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
     {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(|dir| PathBuf::from(dir).join("rustich"))
@@ -122,6 +154,9 @@ impl Config {
             .and_then(|path| fs::read_to_string(path).ok())
             .unwrap_or_default();
         let mut config = Self::parse(&text);
+        if config.device_id.is_empty() {
+            config.device_id = crate::sync::new_device_id();
+        }
         let in_plaintext = text.lines().any(is_auth_line);
         config.keep_legacy_auth = !config.legacy_auth.is_empty();
         config.auth = config.legacy_auth.clone();
@@ -181,7 +216,14 @@ impl Config {
                 "auth" => config.legacy_auth = value.to_string(),
                 "quality" => config.quality = Quality::parse(value),
                 "block_ads" => config.block_ads = value == "1",
-                "volume" => config.volume = value.parse().unwrap_or(80.0),
+                "volume" => {
+                    config.volume = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|volume| volume.is_finite())
+                        .map(|volume| volume.clamp(0.0, 100.0))
+                        .unwrap_or(80.0);
+                }
                 "muted" => config.muted = value == "1",
                 "auto_update" => config.auto_update = value == "1",
                 "animate_emotes" => config.animate_emotes = value == "1",
@@ -198,6 +240,10 @@ impl Config {
                 "twitch_client_id" if value.bytes().all(|b| b.is_ascii_alphanumeric()) => {
                     config.twitch_client_id = value.to_owned();
                 }
+                "live_alerts" => config.live_alerts = value == "1",
+                "live_sound" => config.live_sound = value == "1",
+                "toast_position" => config.toast_position = Position::parse(value),
+                "debug_menu" => config.debug_menu = value == "1",
                 "favorite" => {
                     if let Some(name) = crate::util::normalize_channel(value) {
                         if name.len() <= 25 && !config.favorites.contains(&name) {
@@ -217,6 +263,16 @@ impl Config {
                     if !config.multi.contains(&name) && config.multi.len() < 4 {
                         config.multi.push(name);
                     }
+                }
+                "sync_enabled" => config.sync_enabled = value == "1",
+                "sync_folder" => config.sync_folder = value.to_string(),
+                "sync_wifi" => config.sync_wifi = value == "1",
+                "device_id"
+                    if !value.is_empty()
+                        && value.len() <= 64
+                        && value.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    config.device_id = value.to_ascii_lowercase();
                 }
                 _ => {}
             }
@@ -289,6 +345,22 @@ impl Config {
         if !self.twitch_client_id.is_empty() {
             out.push_str(&format!("twitch_client_id={}\n", self.twitch_client_id));
         }
+        out.push_str(&format!(
+            "live_alerts={}\n",
+            if self.live_alerts { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "live_sound={}\n",
+            if self.live_sound { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "toast_position={}\n",
+            self.toast_position.as_str()
+        ));
+        out.push_str(&format!(
+            "debug_menu={}\n",
+            if self.debug_menu { 1 } else { 0 }
+        ));
         for channel in &self.favorites {
             out.push_str(&format!("favorite={channel}\n"));
         }
@@ -300,6 +372,20 @@ impl Config {
         }
         for channel in &self.tabs {
             out.push_str(&format!("tabs={channel}\n"));
+        }
+        out.push_str(&format!(
+            "sync_enabled={}\n",
+            if self.sync_enabled { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "sync_wifi={}\n",
+            if self.sync_wifi { 1 } else { 0 }
+        ));
+        if !self.sync_folder.trim().is_empty() {
+            out.push_str(&format!("sync_folder={}\n", self.sync_folder.trim()));
+        }
+        if !self.device_id.is_empty() {
+            out.push_str(&format!("device_id={}\n", self.device_id));
         }
         if let Some([x, y, width, height]) = self.window {
             out.push_str(&format!("window={x:.0},{y:.0},{width:.0},{height:.0}\n"));
@@ -317,6 +403,81 @@ impl Config {
             }
         } else {
             let _ = replace_config(path, &out);
+        }
+    }
+
+    /// The settings shared between devices, in the form the sync file keeps
+    /// them. Device-only settings (Chatterino's path, the Twitch client id,
+    /// open tabs, the window size) stay out.
+    pub fn sync_snapshot(&self) -> Vec<(String, String)> {
+        let flag = |on: bool| if on { "1".to_string() } else { "0".to_string() };
+        vec![
+            ("quality".to_string(), self.quality.as_str().to_string()),
+            ("block_ads".to_string(), flag(self.block_ads)),
+            (
+                "volume".to_string(),
+                format!("{:.0}", self.volume.clamp(0.0, 100.0)),
+            ),
+            ("muted".to_string(), flag(self.muted)),
+            ("auto_update".to_string(), flag(self.auto_update)),
+            ("animate_emotes".to_string(), flag(self.animate_emotes)),
+            ("animate_messages".to_string(), flag(self.animate_messages)),
+            ("hide_tabs".to_string(), flag(self.hide_tabs)),
+            ("live_alerts".to_string(), flag(self.live_alerts)),
+            ("live_sound".to_string(), flag(self.live_sound)),
+            (
+                "toast_position".to_string(),
+                self.toast_position.as_str().to_string(),
+            ),
+            ("debug_menu".to_string(), flag(self.debug_menu)),
+        ]
+    }
+
+    /// Applies one shared setting from a sync file. Returns whether it changed.
+    pub fn apply_sync(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "quality" => {
+                let quality = Quality::parse(value);
+                if quality != self.quality {
+                    self.quality = quality;
+                    true
+                } else {
+                    false
+                }
+            }
+            "block_ads" => set_flag(&mut self.block_ads, value),
+            "volume" => {
+                let volume = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|volume| volume.is_finite())
+                    .map(|volume| volume.clamp(0.0, 100.0));
+                match volume {
+                    Some(volume) if (volume - self.volume).abs() >= 0.5 => {
+                        self.volume = volume;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            "muted" => set_flag(&mut self.muted, value),
+            "auto_update" => set_flag(&mut self.auto_update, value),
+            "animate_emotes" => set_flag(&mut self.animate_emotes, value),
+            "animate_messages" => set_flag(&mut self.animate_messages, value),
+            "hide_tabs" => set_flag(&mut self.hide_tabs, value),
+            "live_alerts" => set_flag(&mut self.live_alerts, value),
+            "live_sound" => set_flag(&mut self.live_sound, value),
+            "toast_position" => {
+                let position = Position::parse(value);
+                if position != self.toast_position {
+                    self.toast_position = position;
+                    true
+                } else {
+                    false
+                }
+            }
+            "debug_menu" => set_flag(&mut self.debug_menu, value),
+            _ => false,
         }
     }
 
@@ -343,6 +504,11 @@ impl Config {
     pub fn forget_multi(&mut self, channel: &str) {
         self.multi.retain(|name| name != channel);
     }
+}
+
+fn set_flag(slot: &mut bool, value: &str) -> bool {
+    let value = value == "1";
+    std::mem::replace(slot, value) != value
 }
 
 const LEGACY_NOTICE: &str =
@@ -664,6 +830,34 @@ mod tests {
         config.save_to(Some(&path), |_| Ok(()));
         let saved = Config::load_from(Some(&path), || Ok(None), |_| Ok(()));
         assert_eq!(saved.favorites, config.favorites);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn out_of_range_volume_is_clamped() {
+        let path = preferences();
+        for (text, expected) in [("volume=250\n", 100.0), ("volume=-3\n", 0.0), ("volume=NaN\n", 80.0)] {
+            fs::write(&path, text).unwrap();
+            let config = Config::load_from(Some(&path), || Ok(None), |_| Ok(()));
+            assert_eq!(config.volume, expected);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn alert_settings_survive_save_and_load() {
+        let path = preferences();
+        let mut config = Config::default();
+        config.live_alerts = false;
+        config.live_sound = false;
+        config.toast_position = Position::BottomMiddle;
+        config.debug_menu = true;
+        config.save_to(Some(&path), |_| Ok(()));
+        let saved = Config::load_from(Some(&path), || Ok(None), |_| Ok(()));
+        assert!(!saved.live_alerts);
+        assert!(!saved.live_sound);
+        assert_eq!(saved.toast_position, Position::BottomMiddle);
+        assert!(saved.debug_menu);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
